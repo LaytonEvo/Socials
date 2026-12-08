@@ -12,6 +12,7 @@ not look at — so it says out loud that it cannot judge continuity or lip sync.
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -24,12 +25,31 @@ from app.pipeline.acceptance import (
     ShotUnderTest,
     StillScreen,
     Verdict,
+    VideoCalibration,
     assess,
     best_still,
     screen_still,
+    short_side_px,
 )
 from app.pipeline.artefacts import SeamReading
 from scripts.spike.frames import FfmpegFrames
+
+REAL_SHORT_SIDE = short_side_px
+
+#: The population the gate tests judge against: the real one in config/persona.yaml.
+CAL = VideoCalibration(threshold=0.951, framing="talking_head", short_side_px=768, sample_fps=2.0)
+
+#: A face shot in that population. Most tests here are about something other than
+#: framing, so they build shots through this and say nothing more about it.
+Shot = partial(ShotUnderTest, framing="talking_head")
+
+
+@pytest.fixture(autouse=True)
+def _clips_are_the_calibrated_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fake paths these tests pass have no frame to measure; say they are 768."""
+    import app.pipeline.acceptance as module
+
+    monkeypatch.setattr(module, "short_side_px", lambda _path: 768)
 
 
 def _verdict(*findings: Finding) -> Verdict:
@@ -82,10 +102,10 @@ def test_sfx_on_a_shot_with_a_visible_face_is_blocking(monkeypatch: pytest.Monke
     monkeypatch.setattr(module, "cosine", lambda a, b: 0.99)
 
     verdict = assess(
-        [ShotUnderTest("broll", Path("b.mp4"), speaks=False, audio_source="sfx")],
+        [Shot("broll", Path("b.mp4"), speaks=False, audio_source="sfx")],
         reference=cast(Any, np.ones(128)),
         embedder=cast(Any, object()),
-        threshold=0.95,
+        calibration=CAL,
         disclosed=True,
     )
     rules = [f.rule for f in verdict.blocking]
@@ -107,10 +127,10 @@ def test_a_speaking_shot_must_get_its_audio_from_the_voice_provider(
     monkeypatch.setattr(module, "cosine", lambda a, b: 0.99)
 
     verdict = assess(
-        [ShotUnderTest("talk", Path("t.mp4"), speaks=True, audio_source="none")],
+        [Shot("talk", Path("t.mp4"), speaks=True, audio_source="none")],
         reference=cast(Any, np.ones(128)),
         embedder=cast(Any, object()),
-        threshold=0.95,
+        calibration=CAL,
         disclosed=True,
     )
     assert not verdict.accepted
@@ -129,10 +149,10 @@ def test_frames_below_threshold_are_blocking(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(module, "cosine", lambda a, b: 0.944)
 
     verdict = assess(
-        [ShotUnderTest("talk", Path("t.mp4"), speaks=True, audio_source="voice")],
+        [Shot("talk", Path("t.mp4"), speaks=True, audio_source="voice")],
         reference=cast(Any, np.ones(128)),
         embedder=cast(Any, object()),
-        threshold=0.951,
+        calibration=CAL,
         disclosed=True,
     )
     assert not verdict.accepted
@@ -170,10 +190,10 @@ def test_thin_face_coverage_is_refused_not_merely_flagged(
     monkeypatch.setattr(module, "cosine", lambda a, b: 0.99)
 
     verdict = assess(
-        [ShotUnderTest("swing", Path("s.mp4"), speaks=False, audio_source="none")],
+        [Shot("swing", Path("s.mp4"), speaks=False, audio_source="none")],
         reference=cast(Any, np.ones(128)),
         embedder=cast(Any, object()),
-        threshold=0.951,
+        calibration=CAL,
         disclosed=True,
     )
     assert not verdict.accepted, (
@@ -200,10 +220,10 @@ def test_no_face_at_all_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
     verdict = assess(
-        [ShotUnderTest("blind", Path("b.mp4"), speaks=False, audio_source="none")],
+        [Shot("blind", Path("b.mp4"), speaks=False, audio_source="none")],
         reference=cast(Any, np.ones(128)),
         embedder=cast(Any, object()),
-        threshold=0.951,
+        calibration=CAL,
         disclosed=True,
     )
     assert not verdict.accepted, verdict.report()
@@ -216,7 +236,7 @@ def test_an_undisclosed_piece_is_refused() -> None:
         [],
         reference=cast(Any, np.ones(128)),
         embedder=cast(Any, object()),
-        threshold=0.95,
+        calibration=CAL,
         disclosed=False,
     )
     assert not verdict.accepted
@@ -231,7 +251,7 @@ def test_a_multi_shot_piece_always_raises_continuity_for_review() -> None:
         [],
         reference=cast(Any, np.ones(128)),
         embedder=cast(Any, object()),
-        threshold=0.95,
+        calibration=CAL,
         disclosed=True,
     )
     assert not verdict.review, "a zero-shot piece has no continuity to review"
@@ -368,7 +388,7 @@ def _assess(shots: list[ShotUnderTest]) -> Verdict:
         shots,
         reference=cast(Any, np.ones(128)),
         embedder=cast(Any, object()),
-        threshold=0.951,
+        calibration=CAL,
         disclosed=True,
     )
 
@@ -384,8 +404,8 @@ def test_a_shot_with_no_face_by_design_is_not_refused(monkeypatch: pytest.Monkey
     _patch(monkeypatch, score=None)
     verdict = _assess(
         [
-            ShotUnderTest("explain", Path("1.mp4"), speaks=True, audio_source="voice"),
-            ShotUnderTest(
+            Shot("explain", Path("1.mp4"), speaks=True, audio_source="voice"),
+            Shot(
                 "ball_on_the_green",
                 Path("4.mp4"),
                 speaks=False,
@@ -407,7 +427,7 @@ def test_a_stranger_in_a_no_face_shot_still_blocks(monkeypatch: pytest.MonkeyPat
     _patch(monkeypatch, score=0.88)
     verdict = _assess(
         [
-            ShotUnderTest(
+            Shot(
                 "cutaway",
                 Path("4.mp4"),
                 speaks=False,
@@ -415,7 +435,7 @@ def test_a_stranger_in_a_no_face_shot_still_blocks(monkeypatch: pytest.MonkeyPat
                 face_expected=False,
                 persona_present=False,
             ),
-            ShotUnderTest("explain", Path("1.mp4"), speaks=True, audio_source="voice"),
+            Shot("explain", Path("1.mp4"), speaks=True, audio_source="voice"),
         ]
     )
     assert any("not her is on screen" in f.detail for f in verdict.blocking), verdict.report()
@@ -431,7 +451,7 @@ def test_a_face_forward_shot_that_lost_her_face_still_blocks(
     b-roll and pass.
     """
     _patch(monkeypatch, score=None)
-    verdict = _assess([ShotUnderTest("explain", Path("1.mp4"), speaks=True, audio_source="voice")])
+    verdict = _assess([Shot("explain", Path("1.mp4"), speaks=True, audio_source="voice")])
     assert any("cannot vouch" in f.detail for f in verdict.blocking), verdict.report()
 
 
@@ -442,12 +462,8 @@ def test_a_piece_where_no_shot_verifies_identity_is_refused(
     _patch(monkeypatch, score=None)
     verdict = _assess(
         [
-            ShotUnderTest(
-                "a", Path("a.mp4"), speaks=False, audio_source="none", face_expected=False
-            ),
-            ShotUnderTest(
-                "b", Path("b.mp4"), speaks=False, audio_source="none", face_expected=False
-            ),
+            Shot("a", Path("a.mp4"), speaks=False, audio_source="none", face_expected=False),
+            Shot("b", Path("b.mp4"), speaks=False, audio_source="none", face_expected=False),
         ]
     )
     assert any("never checked anywhere" in f.detail for f in verdict.blocking), verdict.report()
@@ -466,8 +482,8 @@ def test_a_shot_containing_her_without_a_face_is_refused(monkeypatch: pytest.Mon
     _patch(monkeypatch, score=None)
     verdict = _assess(
         [
-            ShotUnderTest("explain", Path("1.mp4"), speaks=True, audio_source="voice"),
-            ShotUnderTest(
+            Shot("explain", Path("1.mp4"), speaks=True, audio_source="voice"),
+            Shot(
                 "down_the_line",
                 Path("2.mp4"),
                 speaks=False,
@@ -485,8 +501,8 @@ def test_a_shot_she_is_not_in_is_still_allowed(monkeypatch: pytest.MonkeyPatch) 
     _patch(monkeypatch, score=None)
     verdict = _assess(
         [
-            ShotUnderTest("explain", Path("1.mp4"), speaks=True, audio_source="voice"),
-            ShotUnderTest(
+            Shot("explain", Path("1.mp4"), speaks=True, audio_source="voice"),
+            Shot(
                 "ball",
                 Path("4.mp4"),
                 speaks=False,
@@ -520,7 +536,7 @@ class _Pose:
 
 
 def _golf_shot(**kwargs: Any) -> ShotUnderTest:
-    return ShotUnderTest("pitch", Path("p.mp4"), speaks=False, audio_source="none", **kwargs)
+    return Shot("pitch", Path("p.mp4"), speaks=False, audio_source="none", **kwargs)
 
 
 def _assess_golf(shot: ShotUnderTest, monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> Verdict:
@@ -536,7 +552,7 @@ def _assess_golf(shot: ShotUnderTest, monkeypatch: pytest.MonkeyPatch, **kwargs:
         [shot],
         reference=cast(Any, np.ones(128)),
         embedder=cast(Any, object()),
-        threshold=0.95,
+        calibration=CAL,
         disclosed=True,
         **kwargs,
     )
@@ -624,7 +640,194 @@ def test_every_piece_with_shots_admits_the_golf_is_unmeasured() -> None:
         [],
         reference=cast(Any, np.ones(128)),
         embedder=cast(Any, object()),
-        threshold=0.95,
+        calibration=CAL,
         disclosed=True,
     )
     assert not any("golf content" in f.rule for f in verdict.review)
+
+
+# ------------------------------------------------- frames of the wrong clip --
+def _encode(path: Path, seconds: int) -> Path:
+    import subprocess
+
+    subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", f"testsrc=size=64x64:rate=10:duration={seconds}",
+            "-f", "lavfi", "-i", f"anullsrc=r=44100:cl=mono:d={seconds}",
+            "-shortest", "-pix_fmt", "yuv420p", str(path),
+        ],
+        check=True,
+    )  # fmt: skip
+    return path
+
+
+def test_the_gate_scores_only_the_clip_it_was_given(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Judging a short shot after a long one of the same name must not reuse frames.
+
+    Found 2026-12-08. `assess` extracted to a fixed /tmp/acceptance_<shot name> and never
+    cleared it, so frames past the end of the new clip were the previous clip's and were
+    scored as this one's. Real ffmpeg, because the bug lived in what was left on disk and
+    a stubbed extractor cannot leave anything.
+    """
+    import shutil
+
+    import app.pipeline.acceptance as module
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not available")
+
+    read: list[Path] = []
+
+    def reading(path: Path, embedder: object) -> object:
+        read.append(path)
+        return type("R", (), {"embedding": np.ones(128)})()
+
+    monkeypatch.setattr(module, "read_still", reading)
+    monkeypatch.setattr(module, "cosine", lambda a, b: 0.99)
+
+    def judge(clip: Path) -> int:
+        read.clear()
+        assess(
+            [Shot("setup", clip, speaks=True, audio_source="voice")],
+            reference=cast(Any, np.ones(128)),
+            embedder=cast(Any, object()),
+            calibration=CAL,
+            disclosed=True,
+        )
+        return len(read)
+
+    long_count = judge(_encode(tmp_path / "long.mp4", 5))
+    short_count = judge(_encode(tmp_path / "short.mp4", 2))
+    assert long_count >= 9
+    assert short_count <= 5, (
+        f"a 2-second clip at 2 fps has about 4 frames; the gate read {short_count}, so "
+        f"it is scoring frames left behind by the 5-second clip judged before it"
+    )
+    # And nothing is left behind for the next piece to trip over.
+    assert not any(path.exists() for path in read)
+
+
+# ------------------------------------------ a threshold is for one population --
+def _judge(
+    monkeypatch: pytest.MonkeyPatch, shot: ShotUnderTest, *, size: int | None, score: float = 0.99
+) -> Verdict:
+    import app.pipeline.acceptance as module
+
+    monkeypatch.setattr(module, "_has_audio", lambda _p: True)
+    monkeypatch.setattr(FfmpegFrames, "extract", lambda self, clip, dest, fps: [Path("f.png")] * 10)
+    monkeypatch.setattr(
+        module, "read_still", lambda path, embedder: type("R", (), {"embedding": np.ones(128)})()
+    )
+    monkeypatch.setattr(module, "cosine", lambda a, b: score)
+    monkeypatch.setattr(module, "short_side_px", lambda _path: size)
+    return assess(
+        [shot],
+        reference=cast(Any, np.ones(128)),
+        embedder=cast(Any, object()),
+        calibration=CAL,
+        disclosed=True,
+        captioned=True,
+    )
+
+
+def _identity(verdict: Verdict) -> list[str]:
+    return [f.detail for f in verdict.blocking if "identity" in f.rule]
+
+
+def test_a_shot_inside_the_calibrated_population_is_judged_and_passes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The known-good case: without it, every test below could pass on a gate that
+    refuses everything."""
+    shot = ShotUnderTest(
+        "talk", Path("t.mp4"), speaks=True, audio_source="voice", framing="talking_head"
+    )
+    assert _identity(_judge(monkeypatch, shot, size=768)) == []
+
+
+def test_a_1080_shot_is_not_scored_against_a_768_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bunker run, 2026-10-15. Six takes "failed" a bar never measured for them.
+
+    Scores are set well ABOVE the threshold here on purpose: the refusal is not "she
+    scored low", it is "this number does not apply", and it must hold in both
+    directions. A wide shot that happens to clear a talking-head bar is not verified
+    either.
+    """
+    shot = ShotUnderTest(
+        "setup", Path("s.mp4"), speaks=True, audio_source="voice", framing="talking_head"
+    )
+    (detail,) = _identity(_judge(monkeypatch, shot, size=1078, score=0.99))
+    assert "1078px" in detail and "calibrated on talking_head" in detail
+
+
+def test_a_different_framing_is_not_scored_against_this_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shot = ShotUnderTest(
+        "address", Path("a.mp4"), speaks=True, audio_source="voice", framing="full_body"
+    )
+    (detail,) = _identity(_judge(monkeypatch, shot, size=768))
+    assert "full_body shot" in detail
+
+
+def test_a_face_shot_with_no_declared_framing_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Undeclared is not "the default". Nobody said, so nothing can be matched."""
+    shot = ShotUnderTest("x", Path("x.mp4"), speaks=True, audio_source="voice")
+    (detail,) = _identity(_judge(monkeypatch, shot, size=768))
+    assert "does not declare this shot's framing" in detail
+
+
+def test_a_clip_whose_size_cannot_be_read_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    shot = ShotUnderTest(
+        "talk", Path("t.mp4"), speaks=True, audio_source="voice", framing="talking_head"
+    )
+    (detail,) = _identity(_judge(monkeypatch, shot, size=None))
+    assert "could not be read" in detail
+
+
+def test_the_calibration_accepts_its_own_clips_and_not_the_next_tier() -> None:
+    """Measured 2026-12-08 from the clips themselves: the calibration-day takes have a
+    768px short side and the bunker takes 1078px."""
+    assert CAL.covers_size(768)
+    assert CAL.covers_size(752)  # an encoder rounding to a multiple of 16
+    assert not CAL.covers_size(1078)
+    assert not CAL.covers_size(480)
+
+
+def test_the_real_frame_size_is_read_from_the_file(tmp_path: Path) -> None:
+    import shutil
+
+    if shutil.which("ffprobe") is None:
+        pytest.skip("ffprobe not available")
+    # The real function, captured at import: the autouse fixture above replaces the
+    # module attribute, and this is the one test that must not see the stand-in.
+    assert REAL_SHORT_SIDE(_encode(tmp_path / "c.mp4", 1)) == 64
+    assert REAL_SHORT_SIDE(tmp_path / "missing.mp4") is None
+
+
+def test_a_video_threshold_without_its_population_does_not_load() -> None:
+    from pydantic import ValidationError
+
+    from app.config.schema import PersonaLook
+
+    with pytest.raises(ValidationError, match="threshold_video_population"):
+        PersonaLook(status="decided", identity_threshold_video=0.951)
+
+
+def test_the_configured_calibration_is_the_one_that_was_measured() -> None:
+    from app.config import load_all
+
+    real = VideoCalibration.from_look(load_all().persona.persona.look)
+    assert (real.threshold, real.framing, real.short_side_px, real.sample_fps) == (
+        0.951,
+        "talking_head",
+        768,
+        2.0,
+    )

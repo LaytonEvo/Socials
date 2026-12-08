@@ -47,7 +47,7 @@ from app.identity.embedder import DlibEmbedder
 from app.identity.evaluation import holdout_reference
 from app.models import Generation
 from app.models.session import make_engine
-from app.pipeline.acceptance import ShotUnderTest, assess, screen_still
+from app.pipeline.acceptance import ShotUnderTest, VideoCalibration, assess, screen_still
 from app.pipeline.artefacts import scan as scan_for_seams
 from app.pipeline.assembler import assemble, duration_of, edit_list
 from app.pipeline.captions import Cue, burn_in, split_into_cues, write_srt
@@ -97,6 +97,9 @@ class Shot(TypedDict):
     audio_source: str
     persona_present: bool
     face_expected: bool
+    #: The kind of shot, for matching against the footage the identity threshold was
+    #: calibrated on (`VideoCalibration`). None where there is no face to score.
+    framing: str | None
 
 
 PIECE: list[Shot] = [
@@ -115,6 +118,7 @@ PIECE: list[Shot] = [
         "audio_source": "voice",
         "persona_present": True,
         "face_expected": True,
+        "framing": "talking_head",
     },
     {
         "name": "address",
@@ -133,6 +137,7 @@ PIECE: list[Shot] = [
         "audio_source": "none",
         "persona_present": True,
         "face_expected": True,
+        "framing": "full_body",
     },
     {
         "name": "result",
@@ -149,6 +154,7 @@ PIECE: list[Shot] = [
         "audio_source": "none",
         "persona_present": False,
         "face_expected": False,
+        "framing": None,
     },
     {
         "name": "facepalm",
@@ -166,6 +172,7 @@ PIECE: list[Shot] = [
         "audio_source": "voice",
         "persona_present": True,
         "face_expected": True,
+        "framing": "talking_head",
     },
 ]
 
@@ -241,9 +248,42 @@ def main() -> int:
     print(f"  voice     {voice_slot.model}   lip sync  {sync_slot.model}")
     print("  the swing is NOT rendered: it happens in the cut between address and result")
     print(f"ESTIMATE    ${estimate}")
+    # Before any money: will the gate be able to judge what this run is about to buy?
+    # The identity threshold is a boundary for one kind of footage (VideoCalibration).
+    # On 2026-10-15 this script spent $2.80 on six takes the threshold had never been
+    # measured for, and learned it afterwards. Now it is learned here, for free.
+    calibration = VideoCalibration.from_look(config.persona.persona.look)
+    resolution = str((video_slot.request.get("base") or {}).get("resolution") or "")
+    render_side = int(resolution.rstrip("Pp")) if resolution.rstrip("Pp").isdigit() else None
+    unjudgeable = [
+        f"{s['name']}: "
+        + (
+            f"framing {s['framing']!r}, calibrated for {calibration.framing!r}"
+            if s["framing"] != calibration.framing
+            else f"renders at {resolution}, calibrated at {calibration.short_side_px}px"
+        )
+        for s in PIECE
+        if s["face_expected"]
+        and (
+            s["framing"] != calibration.framing
+            or render_side is None
+            or not calibration.covers_size(render_side)
+        )
+    ]
+    if unjudgeable:
+        print("UNCALIBRATED  the acceptance gate will refuse these shots as unmeasured:")
+        for line in unjudgeable:
+            print(f"    {line}")
     if args.dry_run:
         print("\n--dry-run: nothing billed.")
         return 0
+    if unjudgeable:
+        raise SystemExit(
+            "refusing to spend on shots the gate cannot judge. Calibrate the identity "
+            "threshold for this footage first (like against like: control faces in the "
+            "same framing at the same resolution), or render inside the calibrated "
+            "population."
+        )
     if not args.from_keyframe.is_file():
         raise SystemExit(f"no source keyframe at {args.from_keyframe}")
 
@@ -579,12 +619,13 @@ def main() -> int:
                 persona_present=shot["persona_present"],
                 face_expected=shot["face_expected"],
                 swing=cast("SwingKind | None", shot["swing"]),
+                framing=shot["framing"],
             )
             for shot, pick in chosen
         ],
         reference=reference,
         embedder=embedder,
-        threshold=threshold,
+        calibration=VideoCalibration.from_look(config.persona.persona.look),
         disclosed=True,
         captioned=True,
         pose=pose,

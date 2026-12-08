@@ -32,10 +32,13 @@ refusals whenever the thing unsaid is the thing the gate exists to check.
 from __future__ import annotations
 
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from typing import ClassVar
 
+from app.config.schema import PersonaLook
 from app.identity.embedder import DlibEmbedder, Embedding, cosine
 from app.identity.master_set import read_still
 from app.pipeline.artefacts import SeamReading
@@ -55,6 +58,89 @@ class Finding:
     severity: Severity
     rule: str
     detail: str
+
+
+@dataclass(frozen=True)
+class VideoCalibration:
+    """A video identity threshold, together with the footage it was measured on.
+
+    A threshold is a boundary between two distributions, and it is only a boundary for
+    the population those distributions were drawn from. This project applied a threshold
+    to a population it was not calibrated on five times (stills to video, a dense sample
+    to a sparse-calibrated minimum, portraits to full-body stills, twice more in the
+    lip-sync and seam work) and each time the result was a confident wrong answer. The
+    sixth was already in progress on 2026-10-15: 0.951 was measured on a 768P
+    talking-head shot and applied to 1080P bunker shots, where all six takes "failed".
+
+    So the number does not travel alone. The gate is given this, and a shot outside the
+    population is refused as unmeasured rather than scored against a boundary that was
+    never drawn for it. That is ADR 0012 (unverifiable is not acceptable) applied to
+    the threshold itself.
+    """
+
+    threshold: float
+    #: What kind of shot the calibration clips were, as the shot list names it.
+    framing: str
+    #: The short side of the calibration clips, in pixels. "768P" is 768.
+    short_side_px: int
+    #: The rate the calibration frames were sampled at. The threshold sits just under
+    #: the MINIMUM of that sample, and a minimum is an order statistic: sampling more
+    #: densely reaches further into the tail (ADR 0012, third calibration error).
+    sample_fps: float
+
+    #: How far a clip's short side may sit from the calibrated one. Encoders round to
+    #: even or to multiples of 16, so exact equality would refuse the calibration's own
+    #: clips; the next resolution tier up (1080) is 40% away and nowhere near this.
+    SIZE_TOLERANCE: ClassVar[float] = 0.05
+
+    @classmethod
+    def from_look(cls, look: PersonaLook) -> VideoCalibration:
+        """The calibration recorded in `config/persona.yaml`. Refuses if there is none."""
+        if look.identity_threshold_video is None or look.threshold_video_population is None:
+            raise ValueError(
+                "persona.look has no identity_threshold_video with its "
+                "threshold_video_population, so there is nothing to judge video against"
+            )
+        population = look.threshold_video_population
+        return cls(
+            threshold=float(look.identity_threshold_video),
+            framing=population.framing,
+            short_side_px=population.short_side_px,
+            sample_fps=population.sample_fps,
+        )
+
+    def covers_size(self, short_side_px: int) -> bool:
+        return abs(short_side_px - self.short_side_px) <= self.short_side_px * self.SIZE_TOLERANCE
+
+
+def short_side_px(video: Path) -> int | None:
+    """The short side of a video's frame, read from the file. None if it cannot be read.
+
+    Measured, not declared: the resolution a script asked for is a request, and this
+    project has been billed for one resolution while believing it sent another (ADR 0013).
+    """
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0",
+            str(video),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    try:
+        width, height = (int(part) for part in result.stdout.strip().split(",")[:2])
+    except ValueError:
+        return None
+    return min(width, height)
 
 
 @dataclass(frozen=True)
@@ -105,6 +191,11 @@ class ShotUnderTest:
     #: What came back was a full swing from 30 yards, and the gate called it ACCEPTED
     #: because swing length was measured nowhere. The owner caught it by watching.
     swing: SwingKind | None = None
+    #: What kind of shot this is for the purpose of identity scoring: "talking_head",
+    #: "wide", and so on. Declared by the shot list, like `face_expected`, and compared
+    #: with the framing the threshold was calibrated on. None means nobody said, and a
+    #: face shot whose framing nobody declared cannot be matched to a calibration.
+    framing: str | None = None
 
 
 @dataclass
@@ -162,21 +253,44 @@ def _has_audio(video: Path) -> bool:
     return bool(result.stdout.strip())
 
 
+def _outside_calibration(shot: ShotUnderTest, calibration: VideoCalibration) -> str | None:
+    """Why this shot is not the kind of footage the threshold was measured on, or None."""
+    if shot.framing is None:
+        return (
+            "The shot list does not declare this shot's framing, so it cannot be "
+            "matched to the footage the threshold was calibrated on."
+        )
+    if shot.framing != calibration.framing:
+        return f"This is a {shot.framing} shot."
+    size = short_side_px(shot.path)
+    if size is None:
+        return "The size of this clip's frame could not be read from the file."
+    if not calibration.covers_size(size):
+        return f"This clip's short side is {size}px."
+    return None
+
+
 def assess(
     shots: list[ShotUnderTest],
     *,
     reference: Embedding,
     embedder: DlibEmbedder,
-    threshold: float,
+    calibration: VideoCalibration,
     disclosed: bool,
     captioned: bool = False,
     roll_swing_deg: float | None = None,
     roll_drift_deg: float | None = None,
-    sample_fps: float = 2.0,
     pose: PoseSource | None = None,
 ) -> Verdict:
-    """Judge a finished piece shot by shot."""
+    """Judge a finished piece shot by shot.
+
+    There is no `threshold` argument and no `sample_fps` argument. Both come from the
+    calibration, so a caller cannot pair the threshold with a sampling rate or a kind
+    of footage it was not measured on.
+    """
     verdict = Verdict()
+    threshold = calibration.threshold
+    sample_fps = calibration.sample_fps
 
     if not disclosed:
         verdict.findings.append(
@@ -191,12 +305,18 @@ def assess(
     sampler = FfmpegFrames()
     for shot in shots:
         # -------------------------------------------------------- identity --
-        frames = sampler.extract(shot.path, Path(f"/tmp/acceptance_{shot.name}"), sample_fps)
+        # A fresh directory per shot, deleted afterwards. Until 2026-12-08 this wrote
+        # to a fixed /tmp/acceptance_<shot name> and never cleared it. ffmpeg overwrites
+        # frame 1..N of the new clip and leaves anything past N, so judging a 2-second
+        # "setup" after a 5-second "setup" scored six frames of the EARLIER clip as
+        # part of this one. The gate was reading a shot other than the one it named.
         scores = []
-        for frame in frames:
-            reading = read_still(frame, embedder)
-            if reading.embedding is not None:
-                scores.append(cosine(reading.embedding, reference))
+        with tempfile.TemporaryDirectory(prefix="acceptance_") as scratch:
+            frames = sampler.extract(shot.path, Path(scratch), sample_fps)
+            for frame in frames:
+                reading = read_still(frame, embedder)
+                if reading.embedding is not None:
+                    scores.append(cosine(reading.embedding, reference))
         coverage = len(scores) / len(frames) if frames else 0.0
 
         if shot.persona_present and not shot.face_expected:
@@ -255,6 +375,22 @@ def assess(
                     f"describes too little of the shot to stand for it — min "
                     f"{min(scores):.5f} over {len(scores)} frames is not a pass, it is "
                     f"'cannot say', and this gate refuses rather than guesses.",
+                )
+            )
+        elif (outside := _outside_calibration(shot, calibration)) is not None:
+            # Scored, with enough coverage — and still not a measurement, because the
+            # boundary it would be compared with was drawn for different footage.
+            verdict.findings.append(
+                Finding(
+                    Severity.BLOCKING,
+                    f"{shot.name}: identity",
+                    f"{outside} The identity threshold {threshold} was calibrated on "
+                    f"{calibration.framing} footage with a {calibration.short_side_px}px "
+                    f"short side, and says nothing about this shot either way "
+                    f"(its frames scored min {min(scores):.5f}, mean "
+                    f"{sum(scores) / len(scores):.5f}, for the record). Calibrate a "
+                    f"threshold on this kind of footage, like against like, before "
+                    f"judging it.",
                 )
             )
         elif min(scores) < threshold:

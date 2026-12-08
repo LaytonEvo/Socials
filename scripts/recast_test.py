@@ -44,7 +44,7 @@ from app.costs.guard import BudgetGuard
 from app.identity.dataset import NO_FACE_STILLS, collect, split
 from app.identity.embedder import DlibEmbedder
 from app.identity.evaluation import holdout_reference
-from app.pipeline.acceptance import ShotUnderTest, assess
+from app.pipeline.acceptance import ShotUnderTest, VideoCalibration, assess
 from app.pipeline.assembler import duration_of
 from app.pipeline.disclosure import apply_disclosure
 from app.pipeline.swing import CEILING, SwingKind
@@ -221,7 +221,7 @@ def main() -> int:
         ],
         reference=reference,
         embedder=embedder,
-        threshold=threshold,
+        calibration=VideoCalibration.from_look(config.persona.persona.look),
         disclosed=True,
         pose=pose,
     )

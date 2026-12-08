@@ -432,6 +432,26 @@ class KillCriteriaConfig(BaseModel):
 
 
 # ----------------------------------------------------------------- persona --
+class VideoPopulation(BaseModel):
+    """The footage a video identity threshold was calibrated on.
+
+    Required beside `identity_threshold_video`, because the number is a boundary for
+    this footage and for no other. The acceptance gate refuses a shot outside it.
+    """
+
+    model_config = STRICT
+
+    #: The shot type, as the shot list names it ("talking_head").
+    framing: str = Field(min_length=1)
+    #: The short side of the calibration clips in pixels ("768P" is 768).
+    short_side_px: int = Field(gt=0)
+    #: The frame rate the calibration frames were sampled at.
+    sample_fps: float = Field(gt=0.0)
+    #: The video model the calibration clips were generated on. Recorded, not enforced:
+    #: the gate reads a file and cannot tell which model made it.
+    model: str = Field(min_length=1)
+
+
 class PersonaLook(BaseModel):
     model_config = OPEN
 
@@ -447,6 +467,8 @@ class PersonaLook(BaseModel):
     #: (docs/reports/video-threshold-2026-09-30.md), so the two are kept apart rather
     #: than one being made to serve both.
     identity_threshold_video: float | None = Field(default=None, gt=0.0, le=1.0)
+    #: What that threshold was measured on. Not optional once the threshold is set.
+    threshold_video_population: VideoPopulation | None = None
     #: The bar a KEYFRAME must clear, which is higher than either of the above because a
     #: keyframe is not a deliverable — it is the input to an animation that costs
     #: identity. Measured 2026-10-01: animating drops the worst frame by 0.0165 to 0.0328,
@@ -465,6 +487,13 @@ class PersonaLook(BaseModel):
         below `identity_threshold_video` admits keyframes that arithmetic already says
         will fail, which is the state this field was added to end.
         """
+        if self.identity_threshold_video is not None and self.threshold_video_population is None:
+            raise ValueError(
+                "identity_threshold_video is set without threshold_video_population. A "
+                "video threshold must say what footage it was calibrated on (framing, "
+                "short side, sampling rate, model); without that the gate cannot tell a "
+                "shot it can judge from one it cannot."
+            )
         if self.identity_threshold_keyframe is None or self.identity_threshold_video is None:
             return self
         if self.identity_threshold_keyframe <= self.identity_threshold_video:

@@ -33,7 +33,7 @@ from app.config import (
     load_all,
     require,
 )
-from app.config.schema import PersonaDisclosure, PersonaLook, ProviderSlot
+from app.config.schema import PersonaDisclosure, PersonaLook, ProviderSlot, VideoPopulation
 
 REPO = Path(__file__).resolve().parents[2]
 REAL_CONFIG = REPO / "config"
@@ -414,6 +414,9 @@ def test_the_keyframe_bar_must_sit_above_the_video_bar() -> None:
         PersonaLook(
             status="locked",
             identity_threshold_video=0.951,
+            threshold_video_population=VideoPopulation(
+                framing="talking_head", short_side_px=768, sample_fps=2.0, model="any"
+            ),
             identity_threshold_keyframe=0.951,
         )
 

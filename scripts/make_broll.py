@@ -36,7 +36,7 @@ from app.costs.guard import BudgetGuard
 from app.identity.dataset import NO_FACE_STILLS, collect, split
 from app.identity.embedder import DlibEmbedder
 from app.identity.evaluation import holdout_reference
-from app.pipeline.acceptance import ShotUnderTest, assess
+from app.pipeline.acceptance import ShotUnderTest, VideoCalibration, assess
 from app.pipeline.artefacts import scan as scan_for_seams
 from app.pipeline.disclosure import apply_disclosure
 from app.pipeline.golf import apply_house_style
@@ -254,7 +254,6 @@ def main() -> int:
         trigger_word="mollie",
     )
     reference, _ = holdout_reference(dataset, embedder)
-    threshold = float(config.persona.persona.look.identity_threshold_video or 0.0)
 
     finished: list[ShotUnderTest] = []
     for name, shot in ((n, s) for n, s in SHOTS.items() if not n.startswith("_")):
@@ -316,7 +315,7 @@ def main() -> int:
         shots,
         reference=reference,
         embedder=embedder,
-        threshold=threshold,
+        calibration=VideoCalibration.from_look(config.persona.persona.look),
         disclosed=True,
         captioned=True,
         pose=MediapipePose(ROOT / str(config.providers.pose.pose_model)),

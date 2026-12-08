@@ -34,7 +34,14 @@ from app.identity.dataset import NO_FACE_STILLS, collect, split
 from app.identity.embedder import DlibEmbedder, cosine
 from app.identity.evaluation import holdout_reference
 from app.identity.master_set import read_still
-from app.pipeline.acceptance import ShotUnderTest, StillScreen, assess, best_still, screen_still
+from app.pipeline.acceptance import (
+    ShotUnderTest,
+    StillScreen,
+    VideoCalibration,
+    assess,
+    best_still,
+    screen_still,
+)
 from app.pipeline.artefacts import scan as scan_for_seams
 from app.pipeline.assembler import duration_of
 from app.pipeline.captions import burn_in, split_into_cues, write_srt
@@ -581,10 +588,19 @@ def main() -> int:
 
     # ------------------------------------------------------------- the gate --
     verdict = assess(
-        [ShotUnderTest(name="single", path=captioned.path, speaks=True, audio_source="voice")],
+        [
+            ShotUnderTest(
+                name="single",
+                path=captioned.path,
+                speaks=True,
+                audio_source="voice",
+                # This IS the shot the video threshold was calibrated on.
+                framing="talking_head",
+            )
+        ],
         reference=reference,
         embedder=embedder,
-        threshold=threshold,
+        calibration=VideoCalibration.from_look(config.persona.persona.look),
         disclosed=True,
         captioned=True,
         roll_swing_deg=chosen_swing,

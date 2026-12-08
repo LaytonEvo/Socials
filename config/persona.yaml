@@ -77,6 +77,20 @@ persona:
     # automatic is wired to it.
     identity_threshold_video: 0.951
     threshold_video_calibrated_on: 2026-09-30
+    # WHAT 0.951 IS A THRESHOLD FOR. Added 2026-12-08, and required by the config
+    # loader from now on. The calibration clips (video-threshold-2026-09-30.md) were
+    # her talking-head shot and three control faces, animated on one model at 768P and
+    # sampled at 2 fps. On 2026-10-15 the number was applied to 1080P bunker shots in a
+    # wider framing and all six takes "failed" it — which says nothing about those
+    # takes, because no controls were ever animated in that framing to show where the
+    # boundary sits there. The acceptance gate now refuses a shot outside this
+    # population as unmeasured instead of scoring it. A second population needs its
+    # own calibration and its own entry, not a wider tolerance on this one.
+    threshold_video_population:
+      framing: talking_head
+      short_side_px: 768
+      sample_fps: 2.0
+      model: minimax/h3-max-turbo/image-to-video
 
     # KEYFRAMES NEED A HIGHER BAR THAN STILLS, because a keyframe is not a deliverable
     # — it is the input to an animation that costs identity. Measured 2026-10-01 over
