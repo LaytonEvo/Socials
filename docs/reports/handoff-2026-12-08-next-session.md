@@ -19,6 +19,10 @@ reach a session started after they were added.
 fal keeps request history for 90 days. The earliest calls (2026-09-24) fall out of it on
 **2026-12-23**.
 
+0. The owner saved the database address as `DATABASE_PUBLIC_URL` (Railway's own name),
+   not `DATABASE_URL`, and it may still start `postgresql://`. Do not print it. If
+   `DATABASE_URL` is empty, derive it per command and never write it to a file:
+   `export DATABASE_URL="${DATABASE_PUBLIC_URL/#postgres*:\/\//postgresql+psycopg://}"`
 1. Check the environment: `DATABASE_URL`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
    `S3_BUCKET`, `FAL_BILLING_KEY` all non-empty; one `put`/`get`/`delete` round trip
    against the bucket; `make migrate` against `DATABASE_URL`.
