@@ -35,7 +35,9 @@ from app.identity.dataset import NO_FACE_STILLS, collect, split
 from app.identity.embedder import DlibEmbedder, cosine
 from app.identity.evaluation import holdout_reference
 from app.identity.master_set import read_still
-from app.providers.fal import QUEUE_ROOT, api_key, data_uri
+from app.pipeline.spend import Produced
+from app.providers.fal import QUEUE_ROOT, api_key, data_uri, run_once
+from app.providers.types import ProviderError
 from scripts.spike.frames import FfmpegFrames
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -140,6 +142,55 @@ def _verdict(result: ClipResult, threshold: float) -> str:
     if result.minimum >= threshold:
         return "holds every frame"
     return f"DIPS to {result.minimum:.5f}, below {threshold}"
+
+
+def clip_arguments(
+    prompt: str, keyframe: Path, shape: dict[str, Any], last_keyframe: Path | None = None
+) -> dict[str, Any]:
+    """The request body for one image-to-video job."""
+    arguments: dict[str, Any] = {"prompt": prompt, **dict(shape.get("base") or {})}
+    image_field = shape.get("image_field")
+    if not image_field:
+        raise SystemExit(
+            "video slot declares no request.image_field; sending the wrong name is a 422"
+        )
+    # A data URI, not an upload: fal's CDN is public and these frames are her face.
+    arguments[str(image_field)] = data_uri(keyframe)
+    if last_keyframe is not None:
+        end_field = shape.get("end_image_field")
+        if not end_field:
+            raise SystemExit(
+                "a last keyframe was given but the video slot declares no "
+                "request.end_image_field; sending the wrong name is a 422"
+            )
+        arguments[str(end_field)] = data_uri(last_keyframe)
+    arguments[str(shape.get("duration_field", "duration"))] = int(shape.get("duration_s", 5))
+    return arguments
+
+
+def clip_once(
+    client: httpx.Client,
+    model: str,
+    prompt: str,
+    keyframe: Path,
+    shape: dict[str, Any],
+    last_keyframe: Path | None = None,
+) -> Produced:
+    """ONE image-to-video take, with fal's request id. For `PaidCalls.take`.
+
+    `submit_clip` below returns only a URL, which is why no ledger row before
+    2026-12-08 can be joined to fal's own record of the request it paid for.
+    """
+    run = run_once(client, model, clip_arguments(prompt, keyframe, shape, last_keyframe))
+    url = (run.result.get("video") or {}).get("url")
+    if not url:
+        raise ProviderError(
+            f"COMPLETED with no video: {str(run.result)[:400]}",
+            billed=True,
+            request_id=run.request_id,
+        )
+    data = client.get(str(url), timeout=600.0).content
+    return Produced(data=data, content_type="video/mp4", request_id=run.request_id)
 
 
 def submit_clip(

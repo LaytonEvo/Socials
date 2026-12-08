@@ -91,6 +91,7 @@ class RunRecorder:
         unit_price: Decimal,
         price_verified_on: dt.date | None,
         embedding_model: str | None = None,
+        request_id: str | None = None,
     ) -> Keyframe:
         row = Keyframe(
             shot_id=self._shot(shot).id,
@@ -111,6 +112,7 @@ class RunRecorder:
             units=units,
             unit_price=unit_price,
             price_verified_on=price_verified_on,
+            provider_request_id=request_id,
         )
         self.session.commit()
         return row
@@ -133,6 +135,7 @@ class RunRecorder:
         identity_mean: float | None = None,
         status: str = "generating",
         embedding_model: str | None = None,
+        request_id: str | None = None,
     ) -> Generation:
         """One take, recorded the moment the provider bills for it.
 
@@ -168,9 +171,28 @@ class RunRecorder:
             units=units,
             unit_price=unit_price,
             price_verified_on=price_verified_on,
+            provider_request_id=request_id,
         )
         self.session.commit()
         return row
+
+    def score_keyframe(
+        self,
+        keyframe: Keyframe,
+        *,
+        identity_score: float | None,
+        embedding_model: str | None = None,
+    ) -> Keyframe:
+        """Attach the identity score to a keyframe recorded the moment it was billed.
+
+        The keyframe twin of `rescore`, and separate for the same reason: the charge is
+        known when the provider returns and the score is known after the screen runs.
+        """
+        keyframe.identity_score = identity_score
+        if embedding_model is not None:
+            keyframe.embedding_model = embedding_model
+        self.session.commit()
+        return keyframe
 
     def find_take(self, storage_key: str) -> Generation | None:
         """The take already recorded under this key, if there is one.
@@ -223,6 +245,7 @@ class RunRecorder:
         units: Decimal,
         unit_price: Decimal,
         price_verified_on: dt.date | None,
+        request_id: str | None = None,
     ) -> VoiceLine:
         row = VoiceLine(
             shot_id=self._shot(shot).id,
@@ -242,6 +265,7 @@ class RunRecorder:
             units=units,
             unit_price=unit_price,
             price_verified_on=price_verified_on,
+            provider_request_id=request_id,
         )
         row.cost_usd = ledger.total_usd
         self.session.commit()

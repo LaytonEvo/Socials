@@ -28,6 +28,9 @@ from typing import Any
 import httpx
 
 from app.pipeline.errors import PipelineError
+from app.pipeline.spend import Produced
+from app.providers.fal import run_once
+from app.providers.types import ProviderError
 
 
 class LipSyncFailed(PipelineError):
@@ -66,6 +69,41 @@ def should_lip_sync(*, face_forward: bool, has_dialogue: bool) -> SyncDecision:
     if not face_forward:
         return SyncDecision(False, "b-roll — the mouth is not the subject")
     return SyncDecision(True, "face-forward take with dialogue")
+
+
+def lip_sync_once(
+    client: httpx.Client,
+    *,
+    model: str,
+    video_url: str,
+    audio_url: str,
+    base: dict[str, Any],
+    poll_interval_s: float = 5.0,
+) -> Produced:
+    """ONE sync job: one request, one bill. For `PaidCalls.take`.
+
+    `lip_sync` below resubmits when the provider fails to fetch an input, which makes
+    one call up to two paid jobs behind one budget check. This does not retry. When the
+    failure is a fetch failure the raised error says so (`is_fetch_failure`), and the
+    caller decides whether to go through the spend gateway a second time with freshly
+    presigned URLs.
+    """
+    arguments: dict[str, Any] = {"video_url": video_url, "audio_url": audio_url, **base}
+    run = run_once(client, model, arguments, poll_interval_s=poll_interval_s)
+    url = str((run.result.get("video") or {}).get("url") or "")
+    if not url:
+        raise ProviderError(
+            f"sync COMPLETED with no video: {str(run.result)[:400]}",
+            billed=True,
+            request_id=run.request_id,
+        )
+    data = client.get(url, timeout=300.0).content
+    return Produced(data=data, content_type="video/mp4", request_id=run.request_id)
+
+
+def is_fetch_failure(error: BaseException) -> bool:
+    """Whether a failed sync was the provider failing to fetch an input (see above)."""
+    return _is_fetch_failure(str(error))
 
 
 def lip_sync(

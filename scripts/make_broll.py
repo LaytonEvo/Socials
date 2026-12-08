@@ -41,8 +41,10 @@ from app.pipeline.artefacts import scan as scan_for_seams
 from app.pipeline.disclosure import apply_disclosure
 from app.pipeline.golf import apply_house_style
 from app.pipeline.golf import check as check_golf
-from app.providers.fal import QUEUE_ROOT, api_key, data_uri
+from app.pipeline.spend import Produced
+from app.providers.fal import QUEUE_ROOT, api_key, data_uri, run_once
 from app.providers.pose import MediapipePose
+from app.providers.types import ProviderError
 
 # REFERENCE_ROOT comes from the single-shot script because that is where the spike's data
 # layout is declared; the no-face exclusions come from the dataset module that owns them.
@@ -94,6 +96,46 @@ SHOTS: dict[str, dict[str, Any]] = {
         ),
     },
 }
+
+
+def edit_arguments(slot: Any, source: Path, instruction: str) -> dict[str, Any]:
+    """The request body for one keyframe edit. Refuses a golf taboo before any call."""
+    prompt = apply_house_style(instruction)
+    for problem in check_golf(prompt):
+        raise SystemExit(f"edit prompt contains {problem.rule} — {problem.why}")
+    shape = dict(slot.request or {})
+    field = str(shape.get("image_field") or "")
+    if not field:
+        raise SystemExit("image.keyframe declares no request.image_field; a wrong name is a 422")
+    payload = data_uri(source)
+    return {
+        "prompt": prompt,
+        field: [payload] if shape.get("image_field_is_list") else payload,
+        **dict(shape.get("base") or {}),
+    }
+
+
+def edit_once(client: httpx.Client, slot: Any, source: Path, instruction: str) -> Produced:
+    """ONE keyframe edit: one request, one bill. For `PaidCalls.keyframe`.
+
+    `edit_keyframe` below redraws up to three times on a seam inside a single call, so
+    one budget check and one ledger row could cover three billed edits. This does not
+    loop. The seam screen and the decision to redraw belong to the caller, where each
+    redraw is its own trip through the spend gateway.
+    """
+    run = run_once(
+        client, str(slot.model), edit_arguments(slot, source, instruction), poll_interval_s=3.0
+    )
+    images = run.result.get("images") or []
+    url = (images[0].get("url") if images else None) or (run.result.get("image") or {}).get("url")
+    if not url:
+        raise ProviderError(
+            f"edit COMPLETED with no image: {str(run.result)[:300]}",
+            billed=True,
+            request_id=run.request_id,
+        )
+    data = client.get(url, timeout=300.0).content
+    return Produced(data=data, content_type="image/png", request_id=run.request_id)
 
 
 def edit_keyframe(

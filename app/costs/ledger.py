@@ -26,6 +26,14 @@ from app.models import CostLedger, Generation, Job
 #: Tables a ledger row may reference, matching `ck_ref_table_vocabulary`.
 REF_TABLES = frozenset({"generation", "job", "keyframe", "voice_line"})
 
+#: Who is making the claim a row makes, matching `ck_source_vocabulary`. A `recorded`
+#: row was written by the run that made the call. A `reconstructed` row was written
+#: later from the provider's own records. ADR 0020 objected to backfilling because the
+#: two would be indistinguishable; this column is what makes them distinguishable.
+RECORDED = "recorded"
+RECONSTRUCTED = "reconstructed"
+SOURCES = frozenset({RECORDED, RECONSTRUCTED})
+
 
 def record_call(
     session: Session,
@@ -36,6 +44,8 @@ def record_call(
     units: Decimal,
     unit_price: Decimal,
     price_verified_on: dt.date | None,
+    provider_request_id: str | None = None,
+    source: str = RECORDED,
 ) -> CostLedger:
     """Write one ledger row. Flushed, not committed: the caller owns the transaction.
 
@@ -45,6 +55,8 @@ def record_call(
     """
     if ref_table not in REF_TABLES:
         raise ValueError(f"ref_table must be one of {sorted(REF_TABLES)}, got {ref_table!r}")
+    if source not in SOURCES:
+        raise ValueError(f"source must be one of {sorted(SOURCES)}, got {source!r}")
 
     row = CostLedger(
         ref_table=ref_table,
@@ -54,6 +66,8 @@ def record_call(
         unit_price=unit_price,
         total_usd=(units * unit_price).quantize(Decimal("0.000001")),
         price_verified_on=price_verified_on,
+        provider_request_id=provider_request_id,
+        source=source,
     )
     session.add(row)
     session.flush()
@@ -67,6 +81,7 @@ def record_generation_cost(
     units: Decimal,
     unit_price: Decimal,
     price_verified_on: dt.date | None,
+    provider_request_id: str | None = None,
 ) -> CostLedger:
     """Set a generation's cost AND write its ledger row, in one flush."""
     row = record_call(
@@ -77,6 +92,7 @@ def record_generation_cost(
         units=units,
         unit_price=unit_price,
         price_verified_on=price_verified_on,
+        provider_request_id=provider_request_id,
     )
     generation.cost_usd = row.total_usd
     session.flush()
@@ -122,6 +138,7 @@ def record_failed_call(
         units=units,
         unit_price=unit_price,
         price_verified_on=price_verified_on,
+        provider_request_id=job.provider_job_id,
     )
     job.status = status
     job.cost_usd = row.total_usd

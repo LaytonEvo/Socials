@@ -87,6 +87,94 @@ def api_key() -> str | None:
     return os.environ.get(KEY_VAR, "").strip() or None
 
 
+#: Queue states that end a request. `FAILED` and `ERROR` are not in fal's documented
+#: list but every script here has polled for them since the spike, and treating an
+#: undocumented terminal state as "still running" would poll to the timeout.
+TERMINAL = frozenset({COMPLETED, "FAILED", "ERROR"})
+
+
+@dataclass(frozen=True)
+class FalRun:
+    """One finished queue request: fal's id for it and what it returned."""
+
+    request_id: str
+    result: dict[str, Any]
+
+
+def run_once(
+    client: httpx.Client,
+    model: str,
+    arguments: dict[str, Any],
+    *,
+    poll_interval_s: float = 5.0,
+    timeout_s: float = 900.0,
+    queue_root: str = QUEUE_ROOT,
+) -> FalRun:
+    """Submit ONE request, wait for it, return its result. Never retries.
+
+    One call here is one billable request, which is the property the spend gateway
+    (`app.pipeline.spend`) is built on: it checks the budget once and writes one ledger
+    row per call, so anything that submitted twice inside a single call would bill
+    twice against one check and one row. Two helpers did exactly that until 2026-12-08
+    (a keyframe edit that redrew up to three times on a seam, and a lip sync that
+    resubmitted on a fetch failure). A retry is a second paid call and belongs to the
+    caller, where the gateway can see it.
+
+    Raises `ProviderRefused` when fal rejected the submission before doing any work,
+    and `ProviderError(billed=True)` for anything after a request id exists, because
+    from that point generation may have happened and the ledger must not lose it.
+    """
+    import time
+
+    response = client.post(f"{queue_root}/{model}", json=arguments)
+    if response.status_code >= 400:
+        detail = response.text[:400]
+        if response.status_code in FREE_STATUS_CODES:
+            raise ProviderRefused(
+                f"fal refused {model} with {response.status_code} at submission, before "
+                f"doing any work: {detail}"
+            )
+        raise ProviderError(
+            f"fal returned {response.status_code} submitting {model}: {detail}", billed=True
+        )
+    submitted = response.json()
+    request_id = str(submitted.get("request_id") or "")
+    status_url = str(submitted.get("status_url") or "")
+    response_url = str(submitted.get("response_url") or "")
+    if not (request_id and status_url and response_url):
+        raise ProviderError(
+            f"fal accepted {model} but returned no request_id or URLs to follow it "
+            f"({sorted(submitted)}); the request may be running and cannot be tracked",
+            billed=True,
+            request_id=request_id or None,
+        )
+
+    deadline = time.monotonic() + timeout_s
+    while True:
+        status = client.get(status_url).json().get("status")
+        if status in TERMINAL:
+            break
+        if time.monotonic() > deadline:
+            raise ProviderError(
+                f"{model} request {request_id} did not finish within {timeout_s:.0f}s. "
+                f"It was accepted, so it is treated as billed.",
+                billed=True,
+                request_id=request_id,
+            )
+        time.sleep(poll_interval_s)
+
+    result = client.get(response_url)
+    if result.status_code >= 400:
+        raise ProviderError(
+            f"{model} request {request_id} failed with {result.status_code} after it was "
+            f"accepted: {result.text[:400]}. Whether fal charges for this is not knowable "
+            f"from here, so it is recorded as billed and reconciled against fal's records.",
+            billed=True,
+            request_id=request_id,
+        )
+    return FalRun(request_id=request_id, result=dict(result.json()))
+
+
 def data_uri(path: Path) -> str:
     """A still as a data URI, so it never reaches a public CDN.
 

@@ -30,8 +30,8 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import sys
-import time
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any, TypedDict, cast
 
@@ -48,22 +48,25 @@ from app.identity.evaluation import holdout_reference
 from app.models import Generation
 from app.models.session import make_engine
 from app.pipeline.acceptance import ShotUnderTest, assess, screen_still
+from app.pipeline.artefacts import scan as scan_for_seams
 from app.pipeline.assembler import assemble, duration_of, edit_list
 from app.pipeline.captions import Cue, burn_in, split_into_cues, write_srt
 from app.pipeline.disclosure import apply_disclosure
-from app.pipeline.lipsync import lip_sync
+from app.pipeline.lipsync import is_fetch_failure, lip_sync_once
 from app.pipeline.recording import ShotSpec, open_run, resume_run
+from app.pipeline.spend import PaidCalls, Produced
 from app.pipeline.swing import SwingKind
 from app.pipeline.takes import measure
 from app.pipeline.voice import pad_to
-from app.providers.fal import QUEUE_ROOT, api_key
+from app.providers.fal import api_key, run_once
 from app.providers.pose import MediapipePose
+from app.providers.types import ProviderError
 from app.storage.keys import key_for
 from app.storage.s3 import S3Storage, bucket_from_env
-from scripts.make_broll import edit_keyframe
+from scripts.make_broll import edit_once
 from scripts.make_single_shot import REFERENCE_ROOT
 from scripts.train_lora import persona_storage_id
-from scripts.video_identity_test import submit_clip
+from scripts.video_identity_test import clip_once
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -167,8 +170,8 @@ PIECE: list[Shot] = [
 ]
 
 
-def speak(client: httpx.Client, slot: Any, voice: Any, text: str, dest: Path) -> Path:
-    """One line of dialogue. Shape copied from the single-shot path, not from memory."""
+def speak_once(client: httpx.Client, slot: Any, voice: Any, text: str) -> Produced:
+    """ONE line of dialogue: one request, one bill. For `PaidCalls.voice`."""
     shape = dict(slot.request or {})
     assert slot.model is not None
     arguments: dict[str, Any] = {
@@ -176,22 +179,16 @@ def speak(client: httpx.Client, slot: Any, voice: Any, text: str, dest: Path) ->
         str(shape.get("voice_field", "voice")): str(voice.voice_id),
         **dict(voice.options or {}),
     }
-    response = client.post(f"{QUEUE_ROOT}/{slot.model}", json=arguments)
-    response.raise_for_status()
-    submitted = response.json()
-    for _ in range(120):
-        if client.get(submitted["status_url"]).json().get("status") in {
-            "COMPLETED",
-            "FAILED",
-            "ERROR",
-        }:
-            break
-        time.sleep(3)
-    url = str((client.get(submitted["response_url"]).json().get("audio") or {}).get("url") or "")
+    run = run_once(client, str(slot.model), arguments, poll_interval_s=3.0)
+    url = str((run.result.get("audio") or {}).get("url") or "")
     if not url:
-        raise SystemExit(f"TTS returned no audio for {dest.name}")
-    dest.write_bytes(client.get(url, timeout=120.0).content)
-    return dest
+        raise ProviderError(
+            f"TTS returned no audio: {str(run.result)[:300]}",
+            billed=True,
+            request_id=run.request_id,
+        )
+    data = client.get(url, timeout=120.0).content
+    return Produced(data=data, content_type="audio/mpeg", request_id=run.request_id)
 
 
 def main() -> int:
@@ -219,10 +216,10 @@ def main() -> int:
 
     config = load_all(ROOT / "config")
     guard = BudgetGuard(config.budget, config.providers)
-    edit_slot, edit_price, _ = guard.price("image", "keyframe")
-    video_slot, video_price, _ = guard.price("video", "golf_1080")
-    voice_slot, voice_price, _ = guard.price("voice", "primary")
-    sync_slot, sync_price, _ = guard.price("lipsync", "primary")
+    edit_slot, _, _ = guard.price("image", "keyframe")
+    video_slot, _, _ = guard.price("video", "golf_1080")
+    voice_slot, _, _ = guard.price("voice", "primary")
+    sync_slot, _, _ = guard.price("lipsync", "primary")
     assert video_slot.model is not None
 
     seconds = sum(s["seconds"] for s in PIECE)
@@ -302,19 +299,20 @@ def main() -> int:
         shots=specs,
     )
 
-    def bill(estimated: Decimal, what: str) -> None:
-        """The guard, ahead of the provider — the other half of the cost rule.
-
-        `guard.price` only says what a unit costs. This is the call that can refuse,
-        and it reads the ledger, which is why `recording.py` exists. The orchestrator
-        (BUILD_PLAN 3.4) should own this pairing; until it does, a run that spends has
-        to do it itself or the ceiling means nothing.
-        """
-        reservation = guard.check(
-            session, estimated_usd=estimated, content_piece_id=recorder.piece.id
-        )
-        if reservation.warning:
-            print(f"  BUDGET    {reservation.warning} ({what})")
+    # Every paid call below goes through this. It asks the guard, counts the call
+    # against --budget, writes the ledger row and uploads the result, in that order;
+    # see `app/pipeline/spend.py` for why the order matters.
+    paid = PaidCalls(
+        session=session,
+        guard=guard,
+        storage=storage,
+        recorder=recorder,
+        run_budget_usd=args.budget,
+        on_warning=lambda message: print(f"  BUDGET    {message}"),
+    )
+    # Keys carry the piece id, so two pieces from the same brief cannot collide and a
+    # resumed run finds the rows its earlier half wrote.
+    tag = f"bunker-{str(recorder.piece.id)[:8]}"
 
     persona_id = persona_storage_id(config.persona.persona.id)
 
@@ -326,41 +324,34 @@ def main() -> int:
         frame_row = None
         for attempt in range(1, args.keyframe_tries + 1):
             reused = attempt == 1 and args.skip_generate and keyframe.is_file()
+            frame_key = key_for(persona_id, "keyframe", f"{tag}-{name}-{attempt}.png")
             if not reused:
-                bill(edit_price, f"{name} keyframe attempt {attempt}")
-                edit_keyframe(client, edit_slot, args.from_keyframe, shot["scene"], keyframe)
+                # One edit, one bill. A redraw — for a seam or for identity — is another
+                # pass round this loop and so another trip through the gateway.
+                frame_row, _ = paid.keyframe(
+                    name,
+                    slot=("image", "keyframe"),
+                    prompt=shot["scene"],
+                    storage_key=frame_key,
+                    call=partial(edit_once, client, edit_slot, args.from_keyframe, shot["scene"]),
+                    local=keyframe,
+                )
+            seam = scan_for_seams(keyframe)
             screen = (
                 screen_still(keyframe, reference=reference, embedder=embedder, threshold=bar)
                 if shot["face_expected"]
                 else None
             )
-            # Recorded whether it passed or not: a rejected attempt was still billed, and
-            # a run that records only its keepers understates itself by its retries.
-            frame_key = key_for(persona_id, "keyframe", f"bunker-{name}-{attempt}.png")
-            storage.put(frame_key, keyframe.read_bytes(), content_type="image/png", overwrite=True)
-            # A reused file was paid for by an earlier run and recorded there. Recording
-            # it again would bill the ledger twice for one call, which is the same
-            # corruption as not recording it at all, pointing the other way.
-            frame_row = (
-                None
-                if reused
-                else recorder.keyframe(
-                    name,
-                    provider=str(edit_slot.backend),
-                    model=str(edit_slot.model),
-                    prompt=shot["scene"],
-                    storage_key=frame_key,
-                    identity_score=(
-                        screen.score
-                        if screen is not None and screen.score == screen.score
-                        else None
-                    ),
-                    units=Decimal(1),
-                    unit_price=edit_price,
-                    price_verified_on=edit_slot.verified_on,
+            if frame_row is not None and not reused and screen is not None:
+                recorder.score_keyframe(
+                    frame_row,
+                    identity_score=screen.score if screen.score == screen.score else None,
                     embedding_model=embedder.model,
                 )
-            )
+            if seam.seamed:
+                # ADR 0018: a seam in a keyframe is in every frame built on it.
+                print(f"  keyframe  attempt {attempt}: {seam.explain()} — redrawing")
+                continue
             if screen is None:
                 print("  keyframe  no face expected in this shot; not screened on identity")
                 break
@@ -391,36 +382,29 @@ def main() -> int:
         rows: dict[Path, Generation | None] = {}
         for index in range(args.takes):
             take = args.out / f"{name}_take_{index}.mp4"
-            reused_take = args.skip_generate and take.is_file()
-            if not reused_take:
-                bill(video_price * Decimal(shot["seconds"]), f"{name} take {index + 1}")
-                url = submit_clip(client, video_slot.model, shot["motion"], keyframe, request)
-                take.write_bytes(client.get(url, timeout=600.0).content)
-            takes.append(take)
-            # Recorded here, not after the pick. Scoring every take of a shot is a dlib
-            # pass over several hundred frames and takes minutes; a crash in there would
-            # otherwise lose takes the provider has already charged for.
-            take_key = key_for(persona_id, "take", f"bunker-{take.stem}.mp4")
-            storage.put(take_key, take.read_bytes(), content_type="video/mp4", overwrite=True)
-            # On reuse: find the row an earlier run wrote, so scoring can complete it,
-            # but write no new ledger row — this run did not pay for this take.
-            rows[take] = (
-                recorder.find_take(take_key)
-                if reused_take
-                else recorder.take(
+            take_key = key_for(persona_id, "take", f"{tag}-{take.stem}.mp4")
+            if args.skip_generate and take.is_file():
+                # An earlier run paid for this file. Find the row it wrote so scoring
+                # can complete it; write no new ledger row.
+                rows[take] = recorder.find_take(take_key)
+            else:
+                # Recorded by the gateway the moment the provider returns, before
+                # scoring: a crash in the dlib pass cannot lose a take already billed.
+                rows[take], _ = paid.take(
                     name,
+                    slot=("video", "golf_1080"),
                     keyframe=frame_row,
-                    provider=str(video_slot.backend),
-                    model=str(video_slot.model),
                     prompt=shot["motion"],
                     params=request,
                     duration_s=float(shot["seconds"]),
                     units=Decimal(shot["seconds"]),
-                    unit_price=video_price,
-                    price_verified_on=video_slot.verified_on,
                     storage_key=take_key,
+                    call=partial(
+                        clip_once, client, str(video_slot.model), shot["motion"], keyframe, request
+                    ),
+                    local=take,
                 )
-            )
+            takes.append(take)
             print(f"  take {index + 1}/{args.takes}  {take.name}")
 
         scores: dict[Path, tuple[float | None, float | None]] = {}
@@ -474,73 +458,65 @@ def main() -> int:
         if not shot["line"]:
             continue
         name = shot["name"]
-        bill(
-            (voice_price * Decimal(len(str(shot["line"]))) / Decimal(1000)).quantize(
-                Decimal("0.000001")
-            ),
-            f"{name} voice",
-        )
-        audio = speak(
-            client,
-            voice_slot,
-            config.persona.persona.voice,
-            str(shot["line"]),
-            args.out / f"{name}_line.mp3",
+        line = str(shot["line"])
+        audio = args.out / f"{name}_line.mp3"
+        paid.voice(
+            name,
+            slot=("voice", "primary"),
+            text=line,
+            voice_id=str(config.persona.persona.voice.voice_id),
+            storage_key=key_for(persona_id, "voice", f"{tag}-{name}.mp3"),
+            call=partial(speak_once, client, voice_slot, config.persona.persona.voice, line),
+            local=audio,
         )
         padded = pad_to(audio, duration_of(pick), args.out / f"{name}_line_padded.mp3")
-        video_key = key_for(persona_id, "take", f"bunker-{name}.mp4")
-        audio_key = key_for(persona_id, "voice", f"bunker-{name}.mp3")
+        # Derived from artefacts already paid for and stored, so these two uploads are
+        # not paid calls: the provider reads its inputs from them.
+        video_key = key_for(persona_id, "take", f"{tag}-{name}-picked.mp4")
+        audio_key = key_for(persona_id, "voice", f"{tag}-{name}-padded.mp3")
         storage.put(video_key, pick.read_bytes(), content_type="video/mp4", overwrite=True)
         storage.put(audio_key, padded.read_bytes(), content_type="audio/mpeg", overwrite=True)
-        recorder.voice(
-            name,
-            text=str(shot["line"]),
-            voice_id=str(config.persona.persona.voice.voice_id),
-            provider=str(voice_slot.backend),
-            storage_key=audio_key,
-            units=Decimal(len(str(shot["line"]))) / Decimal(1000),
-            unit_price=voice_price,
-            price_verified_on=voice_slot.verified_on,
-        )
 
-        def presigned(v: str = video_key, a: str = audio_key) -> tuple[str, str]:
-            return storage.presign_get(v, expires_in=3600), storage.presign_get(a, expires_in=3600)
-
-        take_url, voice_url = presigned()
         assert sync_slot.model is not None
         out = args.out / f"{name}_synced.mp4"
-        bill(sync_price * Decimal(shot["seconds"]), f"{name} lip sync")
-        lip_sync(
-            client,
-            queue_root=QUEUE_ROOT,
-            model=sync_slot.model,
-            video_url=take_url,
-            audio_url=voice_url,
-            base=dict((sync_slot.request or {}).get("base") or {}),
-            dest=out,
-            refresh_urls=presigned,
-        )
+        # A sync whose inputs the provider failed to fetch is worth one more attempt
+        # with fresh URLs (lipsync.py, measured 2026-09-30). Each attempt is its own
+        # paid call: the first is in the ledger as a failed job before the second runs.
+        for sync_attempt in (1, 2):
+            take_url = storage.presign_get(video_key, expires_in=3600)
+            voice_url = storage.presign_get(audio_key, expires_in=3600)
+            try:
+                synced_row, _ = paid.take(
+                    name,
+                    slot=("lipsync", "primary"),
+                    keyframe=frame_row,
+                    prompt=line,
+                    # A lip-synced clip is a derived take: same shot, different model,
+                    # its own bill. `cost_ledger.ref_table` has no "lipsync" value.
+                    params={"kind": "lipsync", "source": video_key},
+                    duration_s=float(shot["seconds"]),
+                    units=Decimal(shot["seconds"]),
+                    storage_key=key_for(
+                        persona_id, "take", f"{tag}-{name}-synced-{sync_attempt}.mp4"
+                    ),
+                    call=partial(
+                        lip_sync_once,
+                        client,
+                        model=str(sync_slot.model),
+                        video_url=take_url,
+                        audio_url=voice_url,
+                        base=dict((sync_slot.request or {}).get("base") or {}),
+                    ),
+                    local=out,
+                )
+            except ProviderError as exc:
+                if sync_attempt == 2 or not is_fetch_failure(exc):
+                    raise
+                print("  lip sync  provider could not fetch its inputs; one more attempt")
+                continue
+            recorder.rescore(synced_row, identity_min=None, identity_mean=None, status="ready")
+            break
         synced[name] = out
-        # A lip-synced clip is a derived take: same shot, different model, its own bill.
-        # `cost_ledger.ref_table` has no "lipsync" value and inventing one would put this
-        # spend outside the vocabulary the ledger is checked against, so it is recorded
-        # as the generation it is, with the model naming what produced it.
-        synced_key = key_for(persona_id, "take", f"bunker-{name}-synced.mp4")
-        storage.put(synced_key, out.read_bytes(), content_type="video/mp4", overwrite=True)
-        recorder.take(
-            name,
-            keyframe=frame_row,
-            provider=str(sync_slot.backend),
-            model=str(sync_slot.model),
-            prompt=str(shot["line"]),
-            params={"kind": "lipsync", "source": video_key},
-            duration_s=duration_of(out),
-            units=Decimal(shot["seconds"]),
-            unit_price=sync_price,
-            price_verified_on=sync_slot.verified_on,
-            storage_key=synced_key,
-            status="ready",
-        )
         print(f"synced      {out.name}")
 
     # ------------------------------------------------------------- assembly --

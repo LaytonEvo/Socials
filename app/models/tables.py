@@ -466,6 +466,19 @@ class CostLedger(Base):
         # against a real invoice can find the stale ones.
         Index("ix_cost_ledger_ref", "ref_table", "ref_id"),
         Index("ix_cost_ledger_created", "created_at"),
+        # `recorded` is a row written by the run that made the call. `reconstructed`
+        # is a row written afterwards from the provider's own records. They are
+        # different kinds of claim (ADR 0020) and must stay distinguishable.
+        one_of("source", "recorded", "reconstructed"),
+        # One provider request, one row. This is what makes a backfill or a
+        # reconciliation idempotent: running it twice cannot double the ledger.
+        Index(
+            "uq_cost_ledger_provider_request",
+            "provider",
+            "provider_request_id",
+            unique=True,
+            postgresql_where=text("provider_request_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[PrimaryKey]
@@ -477,6 +490,11 @@ class CostLedger(Base):
     total_usd: Mapped[Money]
     #: The `verified_on` of the price this row charged against.
     price_verified_on: Mapped[dt.date | None] = mapped_column(nullable=True)
+    #: The provider's own id for the call (fal's `request_id`). Nullable because rows
+    #: written before 2026-12-08 have none. It is the join key against the provider's
+    #: records, which is the only check on this table that does not read this table.
+    provider_request_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    source: Mapped[str] = mapped_column(String(16), nullable=False, server_default="recorded")
     created_at: Mapped[CreatedAt]
 
 

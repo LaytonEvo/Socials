@@ -183,9 +183,12 @@ class TextResult:
 class ProviderError(Exception):
     """A provider refused or failed. Carries whether the attempt was billed."""
 
-    def __init__(self, message: str, *, billed: bool = True) -> None:
+    def __init__(self, message: str, *, billed: bool = True, request_id: str | None = None) -> None:
         super().__init__(message)
         self.billed = billed
+        #: The provider's own id for the call, when it got far enough to have one. It
+        #: is what lets a failed call be found in the provider's records afterwards.
+        self.request_id = request_id
 
 
 class ProviderRefused(ProviderError):
