@@ -708,14 +708,22 @@ pose:
   # The easy half, and verified: the LICENSE file in the installed wheel.
   library_licence: "Apache 2.0 (mediapipe 1.1.0 wheel LICENSE)"
   library_licence_verified_on: 2026-10-13
-  # The half that does not inherit, and NOT verified. Google publishes the pose
-  # model card on ai.google.dev, which this environment's network policy blocks
-  # (403 at the proxy, 2026-10-13). ADR 0002 Finding 1 is the standing reason not
-  # to assume weights follow the library. Measurement only: nothing from this model
-  # enters a render, so this blocks PUBLICATION, not measurement.
-  licence: null
-  licence_verified_on: null
-  licence_cleared_for_publication: false
+  # The half that does not inherit -- now READ, 2026-12-08. Until then this was null:
+  # the model card was behind a proxy 403 (2026-10-13) and ADR 0002 Finding 1 is the
+  # standing reason not to assume weights follow the library. What was read:
+  #   - Google's model card "BlazePose GHUM 3D" (2021-04-16), which covers the Lite,
+  #     Full and Heavy models by name and states "LICENSED UNDER Apache License,
+  #     Version 2.0". PDF sha256 e982460c...6a79ca86.
+  #   - ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker links the Heavy
+  #     weights at huggingface.co/litert-community/MediaPipe-PoseLandmarker-Heavy,
+  #     whose metadata is `license: apache-2.0` and whose pose_landmarker_heavy.task
+  #     has sha256 64437af8...31fcbc7b -- the SAME bytes as pose_model_sha256 above.
+  # So the licence read is a licence for this file, not for a file of the same name.
+  # Apache 2.0 permits commercial use. Measurement only, as before: nothing from this
+  # model enters a render.
+  licence: "Apache 2.0 (Google model card 'BlazePose GHUM 3D'; Hugging Face litert-community/MediaPipe-PoseLandmarker-Heavy)"
+  licence_verified_on: 2026-12-08
+  licence_cleared_for_publication: true
 
 # --- LoRA ------------------------------------------------------------------
 lora:
