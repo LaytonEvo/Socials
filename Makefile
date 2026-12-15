@@ -9,7 +9,7 @@
 #     make check PY=python3.12
 PY ?= $(shell [ -x .venv/bin/python ] && echo .venv/bin/python || echo python3)
 
-.PHONY: check lint types test fmt install migrate migration serve worker demo fetch-models check-embedder clean-runs requirements
+.PHONY: check lint types test fmt install migrate db-pull db-push db-status migration serve worker demo fetch-models check-embedder clean-runs requirements
 
 check: lint types test
 
@@ -61,6 +61,17 @@ test:
 # so this cannot quietly run against the wrong database.
 migrate:
 	$(PY) -m alembic upgrade head
+
+# The working database lives in the container; the bucket is what makes it durable
+# (ADR 0022). Pull at the start of a session, push at the end of any run that wrote rows.
+db-pull:
+	$(PY) -m scripts.db_snapshot pull
+
+db-push:
+	$(PY) -m scripts.db_snapshot push
+
+db-status:
+	$(PY) -m scripts.db_snapshot status
 
 # Generate a migration from the models. ALWAYS read what it produced before
 # committing it: autogenerate misses a CREATE EXTENSION, and it renders some

@@ -21,7 +21,7 @@ from .errors import (
     StorageNotConfigured,
     WouldOverwrite,
 )
-from .keys import KINDS, key_for, persona_of, persona_prefix
+from .keys import KINDS, key_for, persona_of, persona_prefix, system_key
 from .memory import MemoryStorage
 from .s3 import BUCKET_VAR, S3Storage, bucket_from_env
 
@@ -43,6 +43,7 @@ __all__ = [
     "key_for",
     "persona_of",
     "persona_prefix",
+    "system_key",
 ]
 
 

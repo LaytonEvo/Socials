@@ -24,6 +24,12 @@ from .errors import InvalidStorageKey
 
 ROOT: Final = "persona"
 
+#: The one namespace that belongs to no persona: the system's own records, which today
+#: means database snapshots (ADR 0022). Nothing generated may be written here, and
+#: erasing a persona must not need to look here, so `system_key` takes fixed kinds only.
+SYSTEM_ROOT: Final = "system"
+SYSTEM_KINDS: Final = frozenset({"db"})
+
 #: What a key may hold. Each maps to the table whose rows reference it, so an
 #: orphaned object can be found by comparing a prefix listing against a query.
 KINDS: Final = frozenset(
@@ -97,3 +103,23 @@ def persona_of(key: str) -> str:
     if len(parts) < 3 or parts[0] != ROOT:
         raise InvalidStorageKey(f"key {key!r} is not persona-namespaced")
     return _require_uuid(parts[1])
+
+
+def system_key(kind: str, name: str) -> str:
+    """Build a key under `system/<kind>/`. Not for media: see `SYSTEM_ROOT`."""
+    if kind not in SYSTEM_KINDS:
+        raise InvalidStorageKey(
+            f"unknown system kind {kind!r}; expected one of {sorted(SYSTEM_KINDS)}"
+        )
+    if not isinstance(name, str) or not _SAFE_NAME.match(name):
+        raise InvalidStorageKey(f"key part {name!r} is not allowed")
+    return f"{SYSTEM_ROOT}/{kind}/{name}"
+
+
+def check_namespace(key: str) -> None:
+    """Refuse a key that is neither persona-namespaced nor a known system key."""
+    parts = key.split("/")
+    if len(parts) == 3 and parts[0] == SYSTEM_ROOT:
+        system_key(parts[1], parts[2])
+        return
+    persona_of(key)

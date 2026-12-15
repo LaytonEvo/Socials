@@ -17,7 +17,7 @@ from botocore.exceptions import ClientError
 
 from .backend import DEFAULT_PRESIGN_SECONDS, check_expiry
 from .errors import ObjectNotFound, StorageNotConfigured, WouldOverwrite
-from .keys import persona_of
+from .keys import check_namespace
 
 #: boto3 clients are built at runtime and carry no static type. `boto3-stubs[s3]`
 #: would type them, and is deliberately not added: the calls in this module are
@@ -44,7 +44,7 @@ class S3Storage:
         self._client = client or _make_client()
 
     def put(self, key: str, data: bytes, *, content_type: str, overwrite: bool = False) -> str:
-        persona_of(key)
+        check_namespace(key)
         if not overwrite and self.exists(key):
             raise WouldOverwrite(
                 f"s3://{self.bucket}/{key} already exists. Media is write-once: a row "

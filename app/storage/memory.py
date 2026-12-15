@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from .backend import DEFAULT_PRESIGN_SECONDS, check_expiry
 from .errors import ObjectNotFound, WouldOverwrite
-from .keys import persona_of
+from .keys import check_namespace
 
 
 class MemoryStorage:
@@ -21,7 +21,7 @@ class MemoryStorage:
         self._objects: dict[str, tuple[bytes, str]] = {}
 
     def put(self, key: str, data: bytes, *, content_type: str, overwrite: bool = False) -> str:
-        persona_of(key)  # refuse a key that is not persona-namespaced
+        check_namespace(key)  # refuse a key outside the known namespaces
         if not overwrite and key in self._objects:
             raise WouldOverwrite(
                 f"{key} already holds an object. Media is write-once: a row naming this "
