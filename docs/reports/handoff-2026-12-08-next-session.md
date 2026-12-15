@@ -43,3 +43,17 @@ fal keeps request history for 90 days. The earliest calls (2026-09-24) fall out 
 
 The nine in `research-2026-12-08.md`, and whether to pay for a 1080p/full-body identity
 calibration (`make_bunker.py --dry-run` shows which shots are blocked without it).
+
+## Update 2026-12-15
+
+- **Item 2 is done.** All 796 requests' payloads and 646 output files (2.65 GB) are in the
+  bucket under `persona/<id>/fal-archive/<request_id>/`. None had expired. Manifest with
+  checksums and no URLs: `data/fal-archive-manifest-2026-12-15.jsonl`. The one LoRA
+  weights file was not copied (ADR 0010; owner decision).
+- **The managed Postgres cannot be reached from a cloud session** (HTTPS-only network).
+  ADR 0022: the session database is local and snapshotted to the bucket. Item 0 above is
+  void; `DATABASE_URL` is now set by the environment. Start with `make db-pull`.
+- **Item 3 is blocked.** The session's proxy replaces the fal key on every request, so
+  `FAL_BILLING_KEY` in the environment is never sent, and the injected key is refused by
+  the billing endpoints. Needs the owner: either put a billing-scoped key in the "Fal.ai"
+  network secret (if it can also run models), or export usage from the fal dashboard.
