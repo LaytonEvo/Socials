@@ -86,8 +86,20 @@ def test_an_unknown_kind_is_refused() -> None:
 
 
 def test_every_kind_maps_to_something_that_stores_a_key() -> None:
-    """Each kind corresponds to a table column naming a storage key."""
-    assert {"reference", "keyframe", "take", "voice", "render", "manifest", "export"} == KINDS
+    """Each kind corresponds to a table column naming a storage key.
+
+    `source` is the driving footage of a recast; its key is in `generation.params`.
+    """
+    assert {
+        "reference",
+        "keyframe",
+        "take",
+        "voice",
+        "render",
+        "manifest",
+        "export",
+        "source",
+    } == KINDS
 
 
 def test_two_personas_cannot_collide() -> None:

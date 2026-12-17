@@ -41,6 +41,9 @@ KINDS: Final = frozenset(
         "render",  # render
         "manifest",  # render.c2pa_manifest_key
         "export",  # platform cuts (task 3.12)
+        # Real footage a recast is driven by. Somebody else's likeness and performance,
+        # held under their written permission; not a generated artefact.
+        "source",
     }
 )
 

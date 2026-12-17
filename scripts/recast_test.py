@@ -30,28 +30,36 @@ exactly the fault we are trying to leave behind.
 from __future__ import annotations
 
 import argparse
+import math
 import random
 import sys
-import time
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
 import httpx
+from sqlalchemy.orm import Session
 
 from app.config import load_all
 from app.costs.guard import BudgetGuard
 from app.identity.dataset import NO_FACE_STILLS, collect, split
 from app.identity.embedder import DlibEmbedder
 from app.identity.evaluation import holdout_reference
+from app.models.session import database_url, make_engine
+from app.models.snapshot import SnapshotError
+from app.models.snapshot import push as push_snapshot
 from app.pipeline.acceptance import ShotUnderTest, VideoCalibration, assess
 from app.pipeline.assembler import duration_of
 from app.pipeline.disclosure import apply_disclosure
+from app.pipeline.recording import ShotSpec, open_run
+from app.pipeline.spend import PaidCalls, Produced
 from app.pipeline.swing import CEILING, SwingKind
 from app.pipeline.swing import check as check_swing
 from app.pipeline.takes import measure
-from app.providers.fal import QUEUE_ROOT, api_key
+from app.providers.fal import api_key, run_once
 from app.providers.pose import MediapipePose
+from app.providers.types import ProviderError
 from app.storage.keys import key_for
 from app.storage.s3 import S3Storage, bucket_from_env
 from scripts.make_single_shot import REFERENCE_ROOT
@@ -64,31 +72,25 @@ ROOT = Path(__file__).resolve().parents[1]
 REFERENCES = 4
 
 
-def submit_recast(
+def recast_once(
     client: httpx.Client, model: str, video_url: str, refs: list[str], shape: dict[str, Any]
-) -> str:
+) -> Produced:
+    """ONE recast: one request, one bill. For `PaidCalls.take`."""
     arguments: dict[str, Any] = {
         str(shape.get("video_field", "video_url")): video_url,
         str(shape.get("reference_field", "reference_image_urls")): refs,
         **dict(shape.get("base") or {}),
     }
-    response = client.post(f"{QUEUE_ROOT}/{model}", json=arguments)
-    if response.status_code >= 400:
-        raise SystemExit(f"recast submit failed {response.status_code}: {response.text[:400]}")
-    submitted = response.json()
-    for _ in range(400):
-        if client.get(submitted["status_url"]).json().get("status") in {
-            "COMPLETED",
-            "FAILED",
-            "ERROR",
-        }:
-            break
-        time.sleep(3)
-    result = client.get(submitted["response_url"]).json()
-    url = (result.get("video") or {}).get("url")
+    run = run_once(client, model, arguments, timeout_s=1800.0)
+    url = (run.result.get("video") or {}).get("url")
     if not url:
-        raise SystemExit(f"recast finished with no video: {str(result)[:400]}")
-    return str(url)
+        raise ProviderError(
+            f"recast finished with no video: {str(run.result)[:400]}",
+            billed=True,
+            request_id=run.request_id,
+        )
+    data = client.get(str(url), timeout=900.0).content
+    return Produced(data=data, content_type="video/mp4", request_id=run.request_id)
 
 
 def main() -> int:
@@ -120,7 +122,10 @@ def main() -> int:
         raise SystemExit(
             f"source is {seconds:.1f}s; this model takes {low}-{high}s. Trim it and retry."
         )
-    estimate = guard.estimate("video", "recast", Decimal(str(round(seconds, 3))) * args.takes)
+    # Whole seconds, rounded up: how the lip sync turned out to be billed (2026-12-17),
+    # and the direction an estimate can afford to be wrong in.
+    units = Decimal(math.ceil(seconds))
+    estimate = guard.estimate("video", "recast", units * args.takes)
 
     print(f"source      {args.source.name}  {seconds:.2f}s")
     print(
@@ -172,7 +177,32 @@ def main() -> int:
 
     storage = S3Storage(bucket=bucket_from_env())
     persona_id = persona_storage_id(config.persona.persona.id)
-    video_key = key_for(persona_id, "source", "recast-source.mp4")
+    engine = make_engine()
+    session = Session(bind=engine, expire_on_commit=False)
+    spec = ShotSpec(
+        name="recast",
+        description=f"recast of {args.source.name} ({args.declared})",
+        duration_s=float(seconds),
+        face_expected=True,
+        dialogue=None,
+    )
+    recorder = open_run(
+        session,
+        persona_name=str(config.persona.persona.name),
+        brief=f"Recast test — {args.source.name}",
+        video_format="recast",
+        shots=[spec],
+    )
+    paid = PaidCalls(
+        session=session,
+        guard=guard,
+        storage=storage,
+        recorder=recorder,
+        run_budget_usd=args.budget,
+        on_warning=lambda message: print(f"  BUDGET    {message}"),
+    )
+    tag = f"recast-{str(recorder.piece.id)[:8]}"
+    video_key = key_for(persona_id, "source", f"{tag}-source.mp4")
     storage.put(video_key, args.source.read_bytes(), content_type="video/mp4", overwrite=True)
     video_url = storage.presign_get(video_key, expires_in=3600)
     ref_urls = []
@@ -188,8 +218,25 @@ def main() -> int:
     results: list[Path] = []
     for index in range(args.takes):
         take = args.out / f"take_{index}.mp4"
-        url = submit_recast(client, slot.model, video_url, ref_urls, shape)
-        take.write_bytes(client.get(url, timeout=900.0).content)
+        try:
+            paid.take(
+                "recast",
+                slot=("video", "recast"),
+                keyframe=None,
+                prompt=f"recast {args.source.name}",
+                params={"kind": "recast", "source": video_key, **dict(shape.get("base") or {})},
+                duration_s=float(seconds),
+                units=units,
+                storage_key=key_for(persona_id, "take", f"{tag}-take-{index}.mp4"),
+                call=partial(recast_once, client, str(slot.model), video_url, ref_urls, shape),
+                local=take,
+            )
+        finally:
+            # The database is in this container (ADR 0022): push whatever was recorded.
+            try:
+                push_snapshot(engine, database_url(), storage)
+            except SnapshotError as exc:
+                print(f"SNAPSHOT NOT PUSHED: {exc}. Run `make db-push`.")
         results.append(take)
         print(f"  take {index + 1}/{args.takes}  {take.name}  {duration_of(take):.2f}s")
 
@@ -217,6 +264,10 @@ def main() -> int:
                 speaks=False,
                 audio_source="none",
                 swing=cast(SwingKind, args.declared),
+                # Declared honestly: the identity threshold was measured on talking
+                # heads, so the gate will report this shot as unmeasured. That is the
+                # correct answer for a first test; the numbers above are the evidence.
+                framing="full_body",
             )
         ],
         reference=reference,

@@ -33,7 +33,6 @@ LEGACY = frozenset(
         "scripts/evaluate_lora.py",
         "scripts/make_broll.py",
         "scripts/make_piece.py",
-        "scripts/recast_test.py",
         "scripts/spike/fal.py",
         "scripts/video_identity_test.py",
     }
