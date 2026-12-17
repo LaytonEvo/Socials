@@ -110,3 +110,43 @@ def backfill(
         total += billed
     session.flush()
     return BackfillResult(written, skipped, total, tuple(disagreements))
+
+
+@dataclass(frozen=True)
+class Correction:
+    request_id: str
+    recorded_usd: Decimal
+    billed_usd: Decimal
+
+
+def reconcile(
+    session: Session, events: Iterable[Mapping[str, Any]], *, provider: str
+) -> tuple[Correction, ...]:
+    """Bring recorded rows into line with what the provider billed.
+
+    A recorded row holds the price the run expected to pay. Where the provider's billing
+    event for the same request says otherwise, the provider is right: the row's units and
+    total are set to the billed figures and the difference is returned, so the caller can
+    print it and fix whatever made the estimate wrong. Flushed, not committed.
+    """
+    billed = {str(e["request_id"]): e for e in events}
+    rows = session.scalars(
+        select(CostLedger).where(
+            CostLedger.provider == provider,
+            CostLedger.provider_request_id.in_(billed.keys()),
+        )
+    ).all()
+    corrections: list[Correction] = []
+    for row in rows:
+        event = billed[str(row.provider_request_id)]
+        total = Decimal(str(event["cost_total"])).quantize(_CENT_FRACTION)
+        if row.total_usd == total:
+            continue
+        corrections.append(Correction(str(row.provider_request_id), row.total_usd, total))
+        row.total_usd = total
+        # Units become the clip's own units at the price already on the row, so
+        # units x unit_price still equals the total where the price allows it.
+        if row.unit_price:
+            row.units = (total / row.unit_price).quantize(_CENT_FRACTION)
+    session.flush()
+    return tuple(corrections)

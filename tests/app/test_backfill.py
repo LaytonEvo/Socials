@@ -67,3 +67,33 @@ def test_the_billed_total_is_stored_and_a_mismatch_is_reported(session: Session)
     assert result.disagreements == ("req-b",)
     row = session.scalars(select(CostLedger).where(CostLedger.provider_request_id == "req-b")).one()
     assert row.total_usd == Decimal("0.024")
+
+
+def test_reconcile_corrects_a_recorded_row_to_what_was_billed(session: Session) -> None:
+    from app.costs.backfill import reconcile
+    from app.costs.ledger import record_call
+    from app.models import Job
+
+    job = Job(provider="fal", provider_job_id="req-sync", status="succeeded", cost_usd=0)
+    session.add(job)
+    session.flush()
+    record_call(
+        session,
+        ref_table="job",
+        ref_id=job.id,
+        provider="fal",
+        units=Decimal(5),
+        unit_price=Decimal("0.10"),
+        price_verified_on=None,
+        provider_request_id="req-sync",
+    )
+    event = {"request_id": "req-sync", "cost_total": 0.6}
+    corrections = reconcile(session, [event], provider="fal")
+    assert [(c.recorded_usd, c.billed_usd) for c in corrections] == [
+        (Decimal("0.500000"), Decimal("0.600000"))
+    ]
+    row = session.scalars(
+        select(CostLedger).where(CostLedger.provider_request_id == "req-sync")
+    ).one()
+    assert (row.total_usd, row.units) == (Decimal("0.600000"), Decimal("6.000000"))
+    assert reconcile(session, [event], provider="fal") == ()

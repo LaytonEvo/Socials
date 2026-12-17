@@ -16,6 +16,7 @@ the sync costs eight times what a take does, so choosing first is the cheap orde
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from decimal import Decimal
 from functools import partial
@@ -172,7 +173,9 @@ def main() -> int:
         guard.estimate("image", "keyframe", Decimal(1))
         + guard.estimate("video", "golf", seconds * args.takes)
         + guard.estimate("voice", "primary", Decimal(len(SHOT["line"])) / Decimal(1000))
-        + guard.estimate("lipsync", "primary", seconds)
+        # One second over the take: the sync is billed on the clip rounded up, and a
+        # take comes back a fraction longer than asked for.
+        + guard.estimate("lipsync", "primary", seconds + 1)
     )
     print(f"one shot, {args.takes} takes, pick on swing, then sync the winner")
     print(f"  keyframe  {edit_slot.model}")
@@ -475,7 +478,10 @@ def _produce(
                     prompt=SHOT["line"],
                     params={"kind": "lipsync", "source": video_key},
                     duration_s=float(seconds),
-                    units=seconds,
+                    # Billed per second of the clip, rounded UP: a 5.2 s take is six
+                    # seconds on the invoice (measured 2026-12-17, $0.60 against the
+                    # $0.50 this recorded). Padding makes the audio as long as the clip.
+                    units=Decimal(math.ceil(duration_of(clip))),
                     storage_key=key_for(persona_id, "take", f"{tag}-synced-{sync_attempt}.mp4"),
                     call=partial(
                         lip_sync_once,

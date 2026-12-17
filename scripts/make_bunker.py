@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import math
 import sys
 from decimal import Decimal
 from functools import partial
@@ -514,7 +515,8 @@ def main() -> int:
                     # its own bill. `cost_ledger.ref_table` has no "lipsync" value.
                     params={"kind": "lipsync", "source": video_key},
                     duration_s=float(shot["seconds"]),
-                    units=Decimal(shot["seconds"]),
+                    # Billed on the clip rounded UP to a whole second (2026-12-17).
+                    units=Decimal(math.ceil(duration_of(pick))),
                     storage_key=key_for(
                         persona_id, "take", f"{tag}-{name}-synced-{sync_attempt}.mp4"
                     ),
