@@ -248,8 +248,17 @@ providers:
       # 0013 was written about: an unqualified number is not a price. The guard gets the
       # 1080P rate because `request.base` sends 1080P, and `price_basis` makes the config
       # refuse to load if those two ever part.
-      price_usd_per_second: 0.45
-      verified_on: 2026-10-15
+      #
+      # RE-READ 2026-12-17 from fal.ai/models/minimax/h3-max/recast/llms.txt. The price
+      # is now in two parts: "$0.085 per second of output video at 768p or $0.17 per
+      # second at 1080p (5 s minimum), plus $0.022 per 1,000 input video tokens after
+      # the first 4,096 free. One second of input video is about 6,750 tokens, and each
+      # recast shot counts as at least 2.5 s." fal's own example: 10 s costs about
+      # $3.10 at 1080p. The figure below is the 1080P UPPER BOUND per second, output
+      # plus input with no free allowance: 0.17 + 6.75 x 0.022 = 0.3185. It overstates
+      # a 10 s clip by about 3%, which is the direction a guard can afford (ADR 0023).
+      price_usd_per_second: 0.3185
+      verified_on: 2026-12-17
       price_basis:
         resolution: 1080P
       capabilities:

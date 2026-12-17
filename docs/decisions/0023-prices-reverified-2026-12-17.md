@@ -34,3 +34,16 @@ price; a run today is billed at it.
 `lipsync.alternative`, `sfx.primary`. Their dates are left as they were, so the cost guard
 will refuse them once they pass 90 days. That is the intended behaviour: verify a slot
 when a run needs it.
+
+## Addendum, same day: `video.recast` changed
+
+Read from `fal.ai/models/minimax/h3-max/recast/llms.txt`. In October the model billed
+$0.30/s at 768p and $0.45/s at 1080p. It now bills **$0.085/s (768p) or $0.17/s (1080p) of
+output, 5 s minimum, plus $0.022 per 1,000 input video tokens after the first 4,096**, at
+about 6,750 tokens per second of input. fal's example: a 10 s clip is about $3.10 at
+1080p, where it was $4.50.
+
+The config holds one per-second figure, so it now holds the 1080P upper bound,
+0.17 + 6.75 x 0.022 = **$0.3185/s**, which ignores the free allowance and so overstates
+slightly. The first real run is to be reconciled against fal's billing event; if the
+two-part price turns out to matter, the slot needs a second price field, not a guess.
