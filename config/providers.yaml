@@ -109,7 +109,7 @@ providers:
       # at the time and by 3.2x once the discount lapsed. `price_basis` now binds
       # the price to the resolution and the config refuses to load if they part.
       price_usd_per_second: 0.04
-      verified_on: 2026-10-01
+      verified_on: 2026-12-17
       price_basis:
         resolution: 768P
       capabilities:
@@ -175,7 +175,7 @@ providers:
       model: minimax/h3-max-turbo/image-to-video
       endpoint: null
       price_usd_per_second: 0.08
-      verified_on: 2026-10-15
+      verified_on: 2026-12-17
       price_basis:
         resolution: 1080P
       capabilities:
@@ -339,7 +339,7 @@ providers:
       model: fal-ai/nano-banana-2/edit
       endpoint: null
       price_usd_per_image: 0.08
-      verified_on: 2026-09-28
+      verified_on: 2026-12-17
       request:
         image_field: image_urls
         image_field_is_list: true
@@ -501,7 +501,7 @@ providers:
       model: fal-ai/heygen/v3/lipsync/precision
       endpoint: null
       price_usd_per_second: 0.10
-      verified_on: 2026-09-24
+      verified_on: 2026-12-17
       request:
         base:
           # "Allow duration adjustment to match the new audio." Required, because
@@ -619,7 +619,7 @@ providers:
       model: fal-ai/elevenlabs/tts/turbo-v2.5
       endpoint: null
       price_usd_per_1000_characters: 0.05
-      verified_on: 2026-09-24
+      verified_on: 2026-12-17
       # Voice id, speed and delivery are owner choices (D1), settled by ear on
       # 2026-09-24. They live in `config/persona.yaml`, not here: they are
       # persona identity, not provider configuration.

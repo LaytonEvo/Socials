@@ -16,14 +16,14 @@ the sync costs eight times what a take does, so choosing first is the cheap orde
 from __future__ import annotations
 
 import argparse
-import json
 import sys
-import time
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import httpx
+from sqlalchemy.orm import Session
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -34,30 +34,28 @@ from app.identity.dataset import NO_FACE_STILLS, collect, split
 from app.identity.embedder import DlibEmbedder, cosine
 from app.identity.evaluation import holdout_reference
 from app.identity.master_set import read_still
-from app.pipeline.acceptance import (
-    ShotUnderTest,
-    StillScreen,
-    VideoCalibration,
-    assess,
-    best_still,
-    screen_still,
-)
+from app.models import Generation
+from app.models.session import database_url, make_engine
+from app.models.snapshot import SnapshotError
+from app.models.snapshot import push as push_snapshot
+from app.pipeline.acceptance import ShotUnderTest, VideoCalibration, assess, screen_still
 from app.pipeline.artefacts import scan as scan_for_seams
 from app.pipeline.assembler import duration_of
 from app.pipeline.captions import burn_in, split_into_cues, write_srt
 from app.pipeline.disclosure import apply_disclosure
-from app.pipeline.fidelity import detail_pass, require_identity_preserved
 from app.pipeline.golf import apply_house_style
-from app.pipeline.golf import check as check_golf
-from app.pipeline.lipsync import lip_sync, should_lip_sync
+from app.pipeline.lipsync import is_fetch_failure, lip_sync_once, should_lip_sync
+from app.pipeline.recording import ShotSpec, open_run, resume_run
+from app.pipeline.spend import PaidCalls
 from app.pipeline.takes import best_take, measure
-from app.pipeline.voice import pad_to
-from app.providers.fal import QUEUE_ROOT, api_key, data_uri
+from app.pipeline.voice import pad_to, speak_once
+from app.providers.fal import api_key
+from app.providers.types import ProviderError
 from app.storage.keys import key_for
 from app.storage.s3 import S3Storage, bucket_from_env
-from scripts.evaluate_lora import generate as generate_image
+from scripts.make_broll import edit_once
 from scripts.train_lora import persona_storage_id
-from scripts.video_identity_test import submit_clip
+from scripts.video_identity_test import clip_once
 
 ROOT = Path(__file__).resolve().parent.parent
 REFERENCE_ROOT = ROOT / "spike" / "data"
@@ -92,26 +90,16 @@ EDIT_PROMPT = (
 )
 
 
-def keyframe_from_a_real_still(
-    client: httpx.Client,
-    slot: Any,
-    dataset: Any,
-    embedder: Any,
-    reference: Any,
-    dest: Path,
-    source_name: str | None,
-    tries: int = 3,
-) -> tuple[Path, float, float]:
-    """Edit one of her master stills into the shot, rather than rendering her.
+def source_still(dataset: Any, embedder: Any, reference: Any, source_name: str | None) -> Path:
+    """Which of her master stills to edit into the shot, rather than rendering her.
 
-    This is what `config/providers.yaml` decided on 2026-09-28 and what nothing used
-    until now: *"Editing a master still rather than generating a new one, so the face the
-    threshold was calibrated against survives by construction instead of by luck."*
+    This is what `config/providers.yaml` decided on 2026-09-28: *"Editing a master still
+    rather than generating a new one, so the face the threshold was calibrated against
+    survives by construction instead of by luck."*
 
     Measured 2026-10-01 against the generated path: a LoRA keyframe scores 0.97444 and
     produced 0 of 6 passing takes; a real still scores 0.99413, and the same still edited
-    to carry the shot scores 0.98373 and produced 2 of 2. The edit costs about 0.010 of
-    identity where generating her from scratch costs 0.019 before any content is added.
+    to carry the shot scores 0.98373 and produced 2 of 2.
 
     The source must come from the TRAIN split. Scoring a holdout still against a centroid
     built from the holdout is circular, and the number it produces means nothing.
@@ -126,69 +114,15 @@ def keyframe_from_a_real_still(
         chosen = next((s for s in candidates if s.path.stem == source_name), None)
         if chosen is None:
             raise SystemExit(f"no train-split master still named {source_name!r}")
-        source = chosen.path
-    else:
-        scored = [
-            (cosine(reading.embedding, reference), still.path)
-            for still in candidates
-            if (reading := read_still(still.path, embedder)).embedding is not None
-        ]
-        if not scored:
-            raise SystemExit("no scorable still in the train split")
-        source = max(scored)[1]
-
-    source_score = screen_still(source, reference=reference, embedder=embedder, threshold=0.0).score
-    shape = dict(slot.request or {})
-    field = str(shape.get("image_field") or "")
-    if not field:
-        raise SystemExit("image.keyframe declares no request.image_field; a wrong name is a 422")
-    payload = data_uri(source)
-    arguments: dict[str, Any] = {
-        "prompt": apply_house_style(EDIT_PROMPT),
-        field: [payload] if shape.get("image_field_is_list") else payload,
-        **dict(shape.get("base") or {}),
-    }
-    for problem in check_golf(str(arguments["prompt"])):
-        raise SystemExit(f"edit prompt contains {problem.rule} — {problem.why}")
-    # Redrawn until the edit comes back without a composite seam (ADR 0018). This model
-    # pastes its content in as a rectangle often enough that the keyframe behind the
-    # owner's one approved video had a hard boundary across its lower third — and it
-    # scored 0.98756 on identity, so the screen that existed could not see it.
-    seams: list[str] = []
-    for attempt in range(tries):
-        response = client.post(f"{QUEUE_ROOT}/{slot.model}", json=arguments)
-        if response.status_code >= 400:
-            raise SystemExit(f"keyframe edit failed {response.status_code}: {response.text[:300]}")
-        submitted = response.json()
-        for _ in range(150):
-            if client.get(submitted["status_url"]).json().get("status") in {
-                "COMPLETED",
-                "FAILED",
-                "ERROR",
-            }:
-                break
-            time.sleep(3)
-        result = client.get(submitted["response_url"]).json()
-        images = result.get("images") or []
-        url = (images[0].get("url") if images else None) or (result.get("image") or {}).get("url")
-        if not url:
-            raise SystemExit(f"edit COMPLETED with no image: {str(result)[:300]}")
-        dest.write_bytes(client.get(url, timeout=300.0).content)
-        seam = scan_for_seams(dest)
-        if not seam.seamed:
-            if seams:
-                print(f"  keyframe redrawn {len(seams)}x for seams: {'; '.join(seams)}")
-            break
-        seams.append(f"attempt {attempt + 1} scored {seam.score:.1f}")
-        print(f"  keyframe attempt {attempt + 1}: {seam.explain()} — redrawing")
-    else:
-        raise SystemExit(
-            f"every one of {tries} keyframe edits came back seamed ({'; '.join(seams)}). "
-            f"This is the edit model pasting its content in as a rectangle, not bad luck; "
-            f"change the edit prompt or the source still rather than drawing again."
-        )
-    edited_score = screen_still(dest, reference=reference, embedder=embedder, threshold=0.0).score
-    return source, source_score, edited_score
+        return Path(chosen.path)
+    scored = [
+        (cosine(reading.embedding, reference), still.path)
+        for still in candidates
+        if (reading := read_still(still.path, embedder)).embedding is not None
+    ]
+    if not scored:
+        raise SystemExit("no scorable still in the train split")
+    return Path(max(scored)[1])
 
 
 def main() -> int:
@@ -199,12 +133,7 @@ def main() -> int:
     # identity-passing take to rank. The run that drew the owner's "weird head tilt" had
     # exactly one, so the swing ranking had nothing to choose between.
     parser.add_argument("--takes", type=int, default=6)
-    parser.add_argument("--keyframes", type=int, default=4)
-    parser.add_argument(
-        "--generate-keyframe",
-        action="store_true",
-        help="render her with the LoRA instead of editing one of her real stills",
-    )
+    parser.add_argument("--keyframe-tries", type=int, default=3)
     parser.add_argument(
         "--source-still",
         default=None,
@@ -215,11 +144,6 @@ def main() -> int:
         action="store_true",
         help="do not pin the last frame; steadier head, much worse identity",
     )
-    parser.add_argument(
-        "--detail-pass",
-        action="store_true",
-        help="run the clarity-upscaler fidelity pass; unnecessary at lora_scale 1.7",
-    )
     parser.add_argument("--seconds", type=int, default=None, help="5-15; the brief's shot 1 is 6")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--skip-generate", action="store_true")
@@ -228,12 +152,9 @@ def main() -> int:
     config = load_all(ROOT / "config")
     look = config.persona.persona.look
     threshold = float(look.identity_threshold_video or look.identity_threshold or 0)
-    artefact = json.loads((ROOT / "spike" / "runs" / "lora" / "artefact.json").read_text())
     guard = BudgetGuard(config.budget, config.providers)
 
-    image_slot, _, _ = guard.price("image", "lora_inference")
     edit_slot, _, _ = guard.price("image", "keyframe")
-    detail_slot, _, _ = guard.price("image", "detail_pass")
     video_slot, _, _ = guard.price("video", "golf")
     voice_slot, _, _ = guard.price("voice", "primary")
     sync_slot, _, _ = guard.price("lipsync", "primary")
@@ -245,23 +166,16 @@ def main() -> int:
     video_request = dict(video_slot.request or {})
     video_request["duration_s"] = int(seconds)
 
+    # One keyframe, not `--keyframe-tries` of them: a redraw is the exception, and the
+    # run budget, not this figure, is what bounds it (ADR 0021).
     estimate = (
-        (
-            guard.estimate("image", "lora_inference", Decimal(args.keyframes))
-            if args.generate_keyframe
-            else guard.estimate("image", "keyframe", Decimal(1))
-        )
-        + guard.estimate("image", "detail_pass", Decimal(1))
+        guard.estimate("image", "keyframe", Decimal(1))
         + guard.estimate("video", "golf", seconds * args.takes)
         + guard.estimate("voice", "primary", Decimal(len(SHOT["line"])) / Decimal(1000))
         + guard.estimate("lipsync", "primary", seconds)
     )
-    print(
-        f"one shot, {args.takes} takes, pick on swing, then sync the winner"
-        if not args.generate_keyframe
-        else f"one shot, {args.keyframes} keyframes screened, {args.takes} takes, then sync"
-    )
-    print(f"  keyframe  {image_slot.model if args.generate_keyframe else edit_slot.model}")
+    print(f"one shot, {args.takes} takes, pick on swing, then sync the winner")
+    print(f"  keyframe  {edit_slot.model}")
     print(f"  video     {video_slot.model}")
     print(f"  voice     {voice_slot.model}")
     print(f"  lip sync  {sync_slot.model}")
@@ -273,11 +187,14 @@ def main() -> int:
     run_budget = guard.require_run_budget(args.budget)
     if estimate > run_budget:
         raise SystemExit(f"estimate ${estimate} exceeds run budget ${run_budget}; refusing")
+    # Found before any money moves, not after: every finished piece is signed and there
+    # is no flag to skip it, so a run that cannot sign cannot finish.
+    signing = credentials()
 
     args.out.mkdir(parents=True, exist_ok=True)
     embedder = DlibEmbedder(config.providers)
     client = httpx.Client(
-        timeout=300.0, headers={"Authorization": f"Key {api_key()}"} if api_key() else {}
+        timeout=900.0, headers={"Authorization": f"Key {api_key()}"} if api_key() else {}
     )
 
     # The reference is needed twice — once to screen the keyframe and once to judge the
@@ -291,124 +208,132 @@ def main() -> int:
     )
     reference, _ = holdout_reference(dataset, embedder)
 
-    # ------------------------------------------------------------ keyframe --
-    # Two sources, and the default is the one the config chose on 2026-09-28: edit one of
-    # her real stills rather than render her. Generation stays behind --generate-keyframe
-    # for shots no still can carry — an action mid-swing, a view from behind her.
-    keyframe = args.out / "keyframe.png"
-    look = config.persona.persona.look
-    still_threshold = look.identity_threshold_keyframe or look.identity_threshold
-    if still_threshold is None:
-        raise SystemExit(
-            "neither persona.look.identity_threshold_keyframe nor identity_threshold is "
-            "set; a keyframe cannot be screened against a threshold that does not exist"
-        )
-    if not args.generate_keyframe:
-        if not (args.skip_generate and keyframe.is_file()):
-            source, source_score, edited_score = keyframe_from_a_real_still(
-                client, edit_slot, dataset, embedder, reference, keyframe, args.source_still
-            )
-            print(
-                f"keyframe    edited from {source.name}: {source_score:.5f} -> {edited_score:.5f}"
-            )
-        else:
-            print(f"keyframe    {keyframe.name} (reused)")
-    else:
-        # The KEYFRAME bar, not the stills bar. A keyframe is the input to an animation that
-        # costs 0.0165-0.0328 off the worst frame, so one at the stills threshold of 0.9619
-        # lands below the video threshold of 0.951 and its take is refused. Five of six runs
-        # failed precisely that way on keyframes the stills screen had passed.
-        if not (args.skip_generate and keyframe.is_file()):
-            prompt = apply_house_style(SHOT["still"].format(w=artefact["trigger_word"]))
-            for problem in check_golf(prompt):
-                raise SystemExit(f"shot prompt contains {problem.rule} — {problem.why}")
-            assert image_slot.model is not None
-            # Candidates screened and the hunt STOPS at the first one that clears, because
-            # identity is lost here or not at all. Measured 2026-10-01: animating costs 0.0165
-            # to 0.0477 off the worst frame, so a keyframe at the stills threshold of 0.9619
-            # lands under the video threshold of 0.951 and its take is refused. The bar here is
-            # `identity_threshold_keyframe`, which carries that margin. Roughly 1 draw in 40
-            # clears it, at $0.035 a draw against $1.46 for the takes and sync underneath.
-            screens: list[StillScreen] = []
-            for candidate_index in range(args.keyframes):
-                candidate = args.out / f"keyframe_{candidate_index}.png"
-                url = generate_image(
-                    client,
-                    image_slot.model,
-                    prompt,
-                    artefact["weights_url"],
-                    float(image_slot.options.get("lora_scale", 1.0)),
-                    dict((image_slot.request or {}).get("base") or {}),
-                )
-                candidate.write_bytes(client.get(url, timeout=180.0).content)
-                screen = screen_still(
-                    candidate, reference=reference, embedder=embedder, threshold=still_threshold
-                )
-                screens.append(screen)
-                print(
-                    f"  keyframe {candidate_index + 1}/{args.keyframes}: {screen.score:.5f} "
-                    f"{'CLEARS' if screen.passes else 'below ' + format(still_threshold, '.4f')}"
-                )
-                if screen.passes:
-                    # Stop paying for draws once one clears. Later draws cannot improve the
-                    # outcome — the gate is a threshold, not a beauty contest.
-                    break
-            chosen = best_still(screens)
-            if not chosen.passes:
-                spread = ", ".join(f"{s.score:.5f}" for s in screens)
-                raise SystemExit(
-                    f"no keyframe in {len(screens)} draws reached {still_threshold:.4f} "
-                    f"(best {chosen.score:.5f}; all: {spread}). Refusing before paying for "
-                    "video and sync — animating costs 0.0165 to 0.0477 off the worst frame, so "
-                    "a keyframe below this bar produces a take the gate will refuse, and no "
-                    "later stage recovers identity the first frame never had."
-                )
-            chosen.path.replace(keyframe)
-        print(f"keyframe    {keyframe.name}")
+    storage = S3Storage(bucket=bucket_from_env())
+    engine = make_engine()
+    session = Session(bind=engine, expire_on_commit=False)
+    spec = ShotSpec(
+        name="single",
+        description=SHOT["motion"],
+        duration_s=float(seconds),
+        face_expected=True,
+        dialogue=SHOT["line"],
+    )
+    brief = "Single shot — first tee, water left"
+    recorder = resume_run(session, brief=brief, shots=[spec]) if args.skip_generate else None
+    if recorder is not None:
+        print(f"resuming    piece {recorder.piece.id}")
+    recorder = recorder or open_run(
+        session,
+        persona_name=str(config.persona.persona.name),
+        brief=brief,
+        video_format="talking_head",
+        shots=[spec],
+    )
+    # Every paid call below goes through this. It asks the guard, counts the call
+    # against --budget, writes the ledger row and uploads the result, in that order;
+    # see `app/pipeline/spend.py` for why the order matters.
+    paid = PaidCalls(
+        session=session,
+        guard=guard,
+        storage=storage,
+        recorder=recorder,
+        run_budget_usd=args.budget,
+        on_warning=lambda message: print(f"  BUDGET    {message}"),
+    )
+    tag = f"single-{str(recorder.piece.id)[:8]}"
+    persona_id = persona_storage_id(config.persona.persona.id)
 
-    # ------------------------------------------------------- fidelity pass --
-    # The owner's verdict on an otherwise-passing shot was "it's her but almost a more AI
-    # version of her", and that measured out: a flux+LoRA keyframe carries 100.2 of fine
-    # detail against 222.7 for her own training stills. The pass takes it to 204.2 — 92% of
-    # her stills — and moves identity by -0.00165. Applied to the WINNER only, after the
-    # hunt, so a 40-draw hunt costs one pass rather than forty.
-    # OFF BY DEFAULT since lora_scale went to 1.7, which already renders more fine detail
-    # than her own training stills (256.0 against 222.7) — so there is nothing left for this
-    # stage to add, and three reasons not to run it:
-    #
-    #   * it costs identity, and more at 1.7 than at 1.3. Measured -0.00165 at 1.3 and
-    #     -0.00553 at 1.7, which trips `require_identity_preserved` outright: on an already
-    #     detailed face the upscaler's inventions conflict with what is there.
-    #   * it invents detail, and invented detail is a candidate cause of the uneven
-    #     complexion the owner flagged.
-    #   * its licence is unresolved (SD 1.5 plus ControlNet and ESRGAN components), so
-    #     leaving it out of the default path takes a publishing blocker off the critical
-    #     path rather than carrying it.
-    #
-    # Kept behind a flag rather than deleted, because at a lower lora_scale it doubled
-    # texture for -0.00165 of identity and that may matter again.
-    if args.detail_pass and not (
-        args.skip_generate and (args.out / "keyframe_detailed.png").is_file()
-    ):
-        before = screen_still(
-            keyframe, reference=reference, embedder=embedder, threshold=still_threshold
-        )
-        assert detail_slot.model is not None
-        detailed = detail_pass(
+    try:
+        return _produce(
+            args,
+            config,
+            paid,
+            recorder,
+            storage,
             client,
-            queue_root=QUEUE_ROOT,
-            model=detail_slot.model,
-            source=keyframe,
-            dest=args.out / "keyframe_detailed.png",
-            base=dict((detail_slot.request or {}).get("base") or {}),
+            embedder,
+            dataset,
+            reference,
+            signing,
+            tag=tag,
+            persona_id=persona_id,
+            seconds=seconds,
+            video_request=video_request,
+            threshold=threshold,
+            slots=(edit_slot, video_slot, voice_slot, sync_slot),
         )
-        after = screen_still(
-            detailed, reference=reference, embedder=embedder, threshold=still_threshold
-        )
-        # This provider invents detail, and invented detail on a face is a different face.
-        require_identity_preserved(before.score, after.score)
-        print(f"detail pass {detailed.name}  identity {before.score:.5f} -> {after.score:.5f}")
-        detailed.replace(keyframe)
+    finally:
+        # The database is in this container (ADR 0022). Whatever happened above, the
+        # rows it wrote are pushed to the bucket before the process ends.
+        print(f"\nspent this run: ${paid.spent_this_run} of ${run_budget}")
+        try:
+            key, mark = push_snapshot(engine, database_url(), storage)
+            print(f"snapshot    {key} ({mark.ledger_rows} ledger rows)")
+        except SnapshotError as exc:
+            print(f"SNAPSHOT NOT PUSHED: {exc}. Run `make db-push` before this session ends.")
+
+
+def _produce(
+    args: argparse.Namespace,
+    config: Any,
+    paid: PaidCalls,
+    recorder: Any,
+    storage: S3Storage,
+    client: httpx.Client,
+    embedder: Any,
+    dataset: Any,
+    reference: Any,
+    signing: Any,
+    *,
+    tag: str,
+    persona_id: Any,
+    seconds: Decimal,
+    video_request: dict[str, Any],
+    threshold: float,
+    slots: tuple[Any, Any, Any, Any],
+) -> int:
+    edit_slot, video_slot, voice_slot, sync_slot = slots
+
+    # ------------------------------------------------------------ keyframe --
+    # Edit one of her real stills rather than render her. Redrawn until the edit comes
+    # back without a composite seam (ADR 0018), and each redraw is its own paid call.
+    keyframe = args.out / "keyframe.png"
+    frame_row = None
+    if args.skip_generate and keyframe.is_file():
+        print(f"keyframe    {keyframe.name} (reused)")
+    else:
+        source = source_still(dataset, embedder, reference, args.source_still)
+        source_score = screen_still(
+            source, reference=reference, embedder=embedder, threshold=0.0
+        ).score
+        seams: list[str] = []
+        for attempt in range(1, args.keyframe_tries + 1):
+            frame_row, _ = paid.keyframe(
+                "single",
+                slot=("image", "keyframe"),
+                prompt=EDIT_PROMPT,
+                storage_key=key_for(persona_id, "keyframe", f"{tag}-{attempt}.png"),
+                call=partial(edit_once, client, edit_slot, source, EDIT_PROMPT),
+                local=keyframe,
+            )
+            edited = screen_still(keyframe, reference=reference, embedder=embedder, threshold=0.0)
+            recorder.score_keyframe(
+                frame_row,
+                identity_score=edited.score if edited.score == edited.score else None,
+                embedding_model=embedder.model,
+            )
+            seam = scan_for_seams(keyframe)
+            if not seam.seamed:
+                break
+            seams.append(f"attempt {attempt} scored {seam.score:.1f}")
+            print(f"  keyframe attempt {attempt}: {seam.explain()} — redrawing")
+        else:
+            raise SystemExit(
+                f"every one of {args.keyframe_tries} keyframe edits came back seamed "
+                f"({'; '.join(seams)}). This is the edit model pasting its content in as a "
+                f"rectangle, not bad luck; change the edit prompt or the source still."
+            )
+        print(f"keyframe    edited from {source.name}: {source_score:.5f} -> {edited.score:.5f}")
 
     # --------------------------------------------------------------- takes --
     clip = args.out / "take.mp4"
@@ -416,25 +341,37 @@ def main() -> int:
     chosen_drift: float | None = None
     if not (args.skip_generate and clip.is_file()):
         motion = apply_house_style(SHOT["motion"])
-        candidates = []
+        candidates: list[Path] = []
+        rows: dict[Path, Generation | None] = {}
         for take in range(args.takes):
             candidate = args.out / f"take_{take}.mp4"
-            assert video_slot.model is not None
-            # ADR 0007, applied to turbo for the first time: the SAME still as both ends,
-            # so the model interpolates between two known states instead of inventing the
-            # end. Measured 2026-10-01 on one keyframe — 2 of 2 takes passed identity with
-            # it against 0 of 6 without, 100% coverage both times. It does NOT fix the head
-            # tilt (swing went from 12-30 degrees to about 31), but it makes the head end
-            # where it started, and identity is a hard gate where swing is a review item.
-            url = submit_clip(
-                client,
-                video_slot.model,
-                motion,
-                keyframe,
-                video_request,
-                last_keyframe=None if args.free_end else keyframe,
-            )
-            candidate.write_bytes(client.get(url, timeout=300.0).content)
+            take_key = key_for(persona_id, "take", f"{tag}-take-{take}.mp4")
+            if args.skip_generate and candidate.is_file():
+                rows[candidate] = recorder.find_take(take_key)
+            else:
+                # ADR 0007: the SAME still as both ends, so the model interpolates
+                # between two known states instead of inventing the end. Recorded by the
+                # gateway the moment the provider returns, before any scoring.
+                rows[candidate], _ = paid.take(
+                    "single",
+                    slot=("video", "golf"),
+                    keyframe=frame_row,
+                    prompt=motion,
+                    params=video_request,
+                    duration_s=float(seconds),
+                    units=seconds,
+                    storage_key=take_key,
+                    call=partial(
+                        clip_once,
+                        client,
+                        str(video_slot.model),
+                        motion,
+                        keyframe,
+                        video_request,
+                        None if args.free_end else keyframe,
+                    ),
+                    local=candidate,
+                )
             candidates.append(candidate)
             print(f"  take {take + 1}/{args.takes}")
         # Scored against the same reference and the same threshold the gate will use, at
@@ -459,9 +396,27 @@ def main() -> int:
         try:
             best = best_take(measured, threshold=threshold)
         except ValueError as refusal:
-            # Refusing here is the point: the sync below is $0.50 and cannot rescue a take
-            # the gate will refuse on identity.
+            for m in measured:
+                if (row := rows[m.path]) is not None:
+                    recorder.rescore(
+                        row,
+                        identity_min=m.identity_min,
+                        identity_mean=m.identity_mean,
+                        status="auto_rejected",
+                        embedding_model=embedder.model,
+                    )
+            # Refusing here is the point: the sync below costs more than a take and
+            # cannot rescue one the gate will refuse on identity.
             raise SystemExit(f"no usable take — {refusal}") from refusal
+        for m in measured:
+            if (row := rows[m.path]) is not None:
+                recorder.rescore(
+                    row,
+                    identity_min=m.identity_min,
+                    identity_mean=m.identity_mean,
+                    status="ready" if m.path == best.path else "auto_rejected",
+                    embedding_model=embedder.model,
+                )
         print(
             f"  picked {best.path.name} — swing {best.roll_swing_deg:.1f} deg, "
             f"drift {best.roll_drift_deg:+.1f}, ends {best.roll_return_deg:+.1f} from start"
@@ -470,11 +425,9 @@ def main() -> int:
             len([m for m in measured if m.would_pass_gate(threshold=threshold, min_coverage=0.6)])
             == 1
         ):
-            # Worth saying out loud. Identity is a hard constraint and swing only a
-            # preference, so with one eligible take there is no preference expressed at all
-            # — which is how a 30.6-degree swing shipped on 2026-10-01.
             print("    (only one take passed identity, so swing was not actually chosen)")
-        best.path.replace(clip)
+        # Copied, not moved: the numbered file is what `--skip-generate` looks for.
+        clip.write_bytes(best.path.read_bytes())
         chosen_swing, chosen_drift = best.roll_swing_deg, best.roll_drift_deg
 
     if chosen_swing is None:
@@ -486,29 +439,17 @@ def main() -> int:
     # --------------------------------------------------------------- voice --
     line_audio = args.out / "line.mp3"
     if not (args.skip_generate and line_audio.is_file()):
-        shape = dict(voice_slot.request or {})
-        voice = config.persona.persona.voice
-        assert voice_slot.model is not None
-        arguments: dict[str, Any] = {
-            str(shape.get("text_field", "text")): SHOT["line"],
-            str(shape.get("voice_field", "voice")): str(voice.voice_id),
-            **dict(voice.options or {}),
-        }
-        r = client.post(f"{QUEUE_ROOT}/{voice_slot.model}", json=arguments)
-        r.raise_for_status()
-        sub = r.json()
-        for _ in range(120):
-            if client.get(sub["status_url"]).json().get("status") in {
-                "COMPLETED",
-                "FAILED",
-                "ERROR",
-            }:
-                break
-            time.sleep(3)
-        url = str((client.get(sub["response_url"]).json().get("audio") or {}).get("url") or "")
-        if not url:
-            raise SystemExit("TTS returned no audio")
-        line_audio.write_bytes(client.get(url, timeout=120.0).content)
+        paid.voice(
+            "single",
+            slot=("voice", "primary"),
+            text=SHOT["line"],
+            voice_id=str(config.persona.persona.voice.voice_id),
+            storage_key=key_for(persona_id, "voice", f"{tag}-line.mp3"),
+            call=partial(
+                speak_once, client, voice_slot, config.persona.persona.voice, SHOT["line"]
+            ),
+            local=line_audio,
+        )
     print(f"voice       {line_audio.name}")
 
     # ------------------------------------------------------------ lip sync --
@@ -517,31 +458,42 @@ def main() -> int:
     print(f"lip sync    {decision.reason}")
     if not (args.skip_generate and synced.is_file()):
         padded = pad_to(line_audio, duration_of(clip), args.out / "line_padded.mp3")
-        storage = S3Storage(bucket=bucket_from_env())
-        persona_id = persona_storage_id(config.persona.persona.id)
-        video_key = key_for(persona_id, "take", "single-take.mp4")
-        audio_key = key_for(persona_id, "voice", "single-line.mp3")
+        # Derived from artefacts already paid for and stored, so these two uploads are
+        # not paid calls: the provider reads its inputs from them.
+        video_key = key_for(persona_id, "take", f"{tag}-picked.mp4")
+        audio_key = key_for(persona_id, "voice", f"{tag}-padded.mp3")
         storage.put(video_key, clip.read_bytes(), content_type="video/mp4", overwrite=True)
         storage.put(audio_key, padded.read_bytes(), content_type="audio/mpeg", overwrite=True)
-        assert sync_slot.model is not None
-
-        def presigned() -> tuple[str, str]:
-            return (
-                storage.presign_get(video_key, expires_in=3600),
-                storage.presign_get(audio_key, expires_in=3600),
-            )
-
-        take_url, voice_url = presigned()
-        lip_sync(
-            client,
-            queue_root=QUEUE_ROOT,
-            model=sync_slot.model,
-            video_url=take_url,
-            audio_url=voice_url,
-            base=dict((sync_slot.request or {}).get("base") or {}),
-            dest=synced,
-            refresh_urls=presigned,
-        )
+        # A sync whose inputs the provider failed to fetch is worth one more attempt with
+        # fresh URLs. Each attempt is its own paid call.
+        for sync_attempt in (1, 2):
+            try:
+                synced_row, _ = paid.take(
+                    "single",
+                    slot=("lipsync", "primary"),
+                    keyframe=frame_row,
+                    prompt=SHOT["line"],
+                    params={"kind": "lipsync", "source": video_key},
+                    duration_s=float(seconds),
+                    units=seconds,
+                    storage_key=key_for(persona_id, "take", f"{tag}-synced-{sync_attempt}.mp4"),
+                    call=partial(
+                        lip_sync_once,
+                        client,
+                        model=str(sync_slot.model),
+                        video_url=storage.presign_get(video_key, expires_in=3600),
+                        audio_url=storage.presign_get(audio_key, expires_in=3600),
+                        base=dict((sync_slot.request or {}).get("base") or {}),
+                    ),
+                    local=synced,
+                )
+            except ProviderError as exc:
+                if sync_attempt == 2 or not is_fetch_failure(exc):
+                    raise
+                print("  lip sync  provider could not fetch its inputs; one more attempt")
+                continue
+            recorder.rescore(synced_row, identity_min=None, identity_mean=None, status="ready")
+            break
 
     # ---------------------------------------------------------- disclosure --
     final = apply_disclosure(
@@ -573,7 +525,7 @@ def main() -> int:
     signed = sign(
         captioned,
         args.out / "final_signed.mp4",
-        creds=credentials(),
+        creds=signing,
         title="Mollie — " + SHOT["line"][:40],
         persona_name=str(config.persona.persona.name),
         ingredients=[
@@ -609,6 +561,7 @@ def main() -> int:
     print("\n" + "=" * 70)
     print(verdict.report())
     print("=" * 70)
+    recorder.finish(status="assembled" if verdict.accepted else "review")
     return 0 if verdict.accepted else 1
 
 

@@ -26,6 +26,9 @@ from pathlib import Path
 from typing import Any
 
 from app.pipeline.errors import PipelineError
+from app.pipeline.spend import Produced
+from app.providers.fal import run_once
+from app.providers.types import ProviderError
 
 
 class VoiceProvenanceUnverified(PipelineError):
@@ -200,3 +203,24 @@ def narrate(video: Path, lines: list[VoiceLine], dest: Path) -> Path:
             f"could not lay narration onto {video}: {result.stderr.strip()[:400]}"
         )
     return dest
+
+
+def speak_once(client: Any, slot: Any, voice: Any, text: str) -> Produced:
+    """ONE line of dialogue: one request, one bill. For `PaidCalls.voice`."""
+    shape = dict(slot.request or {})
+    assert slot.model is not None
+    arguments: dict[str, Any] = {
+        str(shape.get("text_field", "text")): text,
+        str(shape.get("voice_field", "voice")): str(voice.voice_id),
+        **dict(voice.options or {}),
+    }
+    run = run_once(client, str(slot.model), arguments, poll_interval_s=3.0)
+    url = str((run.result.get("audio") or {}).get("url") or "")
+    if not url:
+        raise ProviderError(
+            f"TTS returned no audio: {str(run.result)[:300]}",
+            billed=True,
+            request_id=run.request_id,
+        )
+    data = client.get(url, timeout=120.0).content
+    return Produced(data=data, content_type="audio/mpeg", request_id=run.request_id)

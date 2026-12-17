@@ -45,13 +45,11 @@ from app.pipeline.spend import Produced
 from app.providers.fal import QUEUE_ROOT, api_key, data_uri, run_once
 from app.providers.pose import MediapipePose
 from app.providers.types import ProviderError
-
-# REFERENCE_ROOT comes from the single-shot script because that is where the spike's data
-# layout is declared; the no-face exclusions come from the dataset module that owns them.
-from scripts.make_single_shot import REFERENCE_ROOT as REFERENCE_ROOT
 from scripts.video_identity_test import submit_clip
 
 ROOT = Path(__file__).resolve().parents[1]
+#: Defined here, not imported from the single-shot script, which imports this module.
+REFERENCE_ROOT = ROOT / "spike" / "data"
 
 #: The brief's shot list, minus shot 1. Shots 2 and 3 are one clip because the brief says
 #: so and is right: a cut between address and strike is a cut across the hardest moment to

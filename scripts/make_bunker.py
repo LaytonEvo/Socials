@@ -33,7 +33,7 @@ import sys
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
-from typing import Any, TypedDict, cast
+from typing import TypedDict, cast
 
 import httpx
 from sqlalchemy.orm import Session
@@ -54,11 +54,11 @@ from app.pipeline.captions import Cue, burn_in, split_into_cues, write_srt
 from app.pipeline.disclosure import apply_disclosure
 from app.pipeline.lipsync import is_fetch_failure, lip_sync_once
 from app.pipeline.recording import ShotSpec, open_run, resume_run
-from app.pipeline.spend import PaidCalls, Produced
+from app.pipeline.spend import PaidCalls
 from app.pipeline.swing import SwingKind
 from app.pipeline.takes import measure
-from app.pipeline.voice import pad_to
-from app.providers.fal import api_key, run_once
+from app.pipeline.voice import pad_to, speak_once
+from app.providers.fal import api_key
 from app.providers.pose import MediapipePose
 from app.providers.types import ProviderError
 from app.storage.keys import key_for
@@ -175,27 +175,6 @@ PIECE: list[Shot] = [
         "framing": "talking_head",
     },
 ]
-
-
-def speak_once(client: httpx.Client, slot: Any, voice: Any, text: str) -> Produced:
-    """ONE line of dialogue: one request, one bill. For `PaidCalls.voice`."""
-    shape = dict(slot.request or {})
-    assert slot.model is not None
-    arguments: dict[str, Any] = {
-        str(shape.get("text_field", "text")): text,
-        str(shape.get("voice_field", "voice")): str(voice.voice_id),
-        **dict(voice.options or {}),
-    }
-    run = run_once(client, str(slot.model), arguments, poll_interval_s=3.0)
-    url = str((run.result.get("audio") or {}).get("url") or "")
-    if not url:
-        raise ProviderError(
-            f"TTS returned no audio: {str(run.result)[:300]}",
-            billed=True,
-            request_id=run.request_id,
-        )
-    data = client.get(url, timeout=120.0).content
-    return Produced(data=data, content_type="audio/mpeg", request_id=run.request_id)
 
 
 def main() -> int:
