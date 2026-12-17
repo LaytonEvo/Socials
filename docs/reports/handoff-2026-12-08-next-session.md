@@ -57,3 +57,20 @@ calibration (`make_bunker.py --dry-run` shows which shots are blocked without it
   `FAL_BILLING_KEY` in the environment is never sent, and the injected key is refused by
   the billing endpoints. Needs the owner: either put a billing-scoped key in the "Fal.ai"
   network secret (if it can also run models), or export usage from the fal dashboard.
+
+## Update 2026-12-17
+
+- **Item 3 is done.** The "Fal.ai" network secret now holds a key with billing read
+  access (prefix must be `Key`, not the form's default `Bearer`). 858 billing events for
+  this project are in the ledger as `reconstructed`, dated when they happened:
+  2026-09 $73.29 (467 calls), 2026-10 $29.20 (391 calls), **$102.49 in all**. Snapshot
+  pushed. Source rows: `data/fal-billing-events-2026-12-17.jsonl`.
+- Billing showed eight endpoints from 2026-09-23 to 09-25 that the first archive missed
+  (63 requests, $24.30). Their outputs are archived too
+  (`data/fal-archive-manifest-2026-12-17.jsonl`).
+- Failed requests were free except the portrait trainer: 100 failed runs at $0.024, $2.40.
+- One archived request has no billing event: a lip sync that returned 500.
+- The fal account also carries about $40 of other work in the same window (product
+  videos, parody sketches). It is not in this ledger and its outputs are not archived.
+- `FAL_KEY` and `FAL_BILLING_KEY` in the environment variables are never sent and can
+  be deleted.
